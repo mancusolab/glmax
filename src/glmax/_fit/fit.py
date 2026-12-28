@@ -14,6 +14,7 @@ from .._misc import default_floating_dtype, inexact_asarray
 from ..family import ExponentialDispersionFamily
 from .irls import IRLSFitter
 from .types import (
+    _initial_nuisance,
     AbstractFitter,
     FittedGLM,
     Params,
@@ -188,7 +189,8 @@ def fit(
       log-link count models with exposure, pass `log(exposure)`, not raw
       exposure.
     - `init`: optional [`glmax.Params`][] for warm-starting; `None` uses the
-      family default.
+      family default. Poisson, Binomial and Negative Binomial keep
+      `disp=1.0` regardless of the supplied value.
     - `fitter`: [`glmax.AbstractFitter`][] strategy. Defaults to
       [`glmax.IRLSFitter`][].
 
@@ -235,11 +237,11 @@ def fit(
     )
 
     if init is not None:
-        _, default_aux = family.init_nuisance()
+        disp, aux = _initial_nuisance(family, init)
         init = Params(
             beta=jnp.asarray(init.beta, dtype=dtype),
-            disp=jnp.asarray(init.disp, dtype=dtype),
-            aux=None if default_aux is None or init.aux is None else jnp.asarray(init.aux, dtype=dtype),
+            disp=jnp.asarray(disp, dtype=dtype),
+            aux=None if init.aux is None or aux is None else jnp.asarray(aux, dtype=dtype),
         )
 
     return _fit_core(X, y, offset, family=family, init=init, fitter=fitter)

@@ -8,7 +8,7 @@ import lineax as lx
 
 from jax import Array, numpy as jnp
 
-from ..family import ExponentialDispersionFamily
+from ..family import Binomial, ExponentialDispersionFamily, NegativeBinomial, Poisson
 
 
 class Params(NamedTuple):
@@ -32,6 +32,17 @@ class Params(NamedTuple):
     beta: Array
     disp: Array
     aux: Array | None
+
+
+def _initial_nuisance(family: ExponentialDispersionFamily, init: Params | None) -> tuple[Array, Array | None]:
+    """Apply warm starts only to nuisance parameters the family can vary."""
+    disp, aux = family.init_nuisance()
+    if init is not None:
+        if not isinstance(family, (Binomial, Poisson, NegativeBinomial)):
+            disp = init.disp
+        if aux is not None and init.aux is not None:
+            aux = init.aux
+    return disp, aux
 
 
 class FitResult(eqx.Module, strict=True):
