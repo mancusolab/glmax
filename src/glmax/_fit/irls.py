@@ -31,63 +31,60 @@ def _irls(
     y: Array,
     family: ExponentialDispersionFamily,
     solver: lx.AbstractLinearSolver,
-    beta_init: Array | None,
-    offset_eta: Array,
+    eta_init: Array,
+    offset: Array,
     disp_init: Array,
     aux_init: Array | None,
     max_iter: int = 1000,
     tol: float = 1e-3,
     step_size: float = 1.0,
 ) -> _IRLSState:
-    """IRLS to solve GLM."""
+    """Run IRLS from a complete starting predictor on the link scale."""
 
     step_size = cast(Array, jnp.asarray(step_size))
     if not isinstance(solver, lx.QR | lx.SVD):
         solver = lx.Normal(solver)
 
-    def objective_fn(y_, eta_, disp_, aux_):
-        contribs = family.negloglikelihood(y_, eta_, disp_, aux_)
-        return jnp.sum(contribs)
+    def objective_fn(eta, disp, aux):
+        return jnp.sum(family.negloglikelihood(y, eta, disp, aux))
 
     def body_fun(val: tuple[Array, ...]):
-        likelihood_o, diff, num_iter, beta_o, eta_o, disp_o, aux_o, _ = val
-
-        # compute means, weights, and gradients
-        mu_k, g_deriv_k, weight = family.calc_weight(eta_o, disp_o, aux_o)
-        r = eta_o + g_deriv_k * (y - mu_k) * step_size - offset_eta
+        objective, _, num_iter, beta, eta, disp, aux, _ = val
+        mu, g_deriv, weight = family.calc_weight(eta, disp, aux)
+        z = (eta - offset) + step_size * g_deriv * (y - mu)
 
         # Scale rows directly to avoid materializing a diagonal weight matrix.
         sqrt_w = jnp.sqrt(weight)
         A = lx.MatrixLinearOperator(X * sqrt_w[:, jnp.newaxis])
-        b = r * sqrt_w
-        beta = lx.linear_solve(A, b, solver=solver).value
+        beta_new = lx.linear_solve(A, z * sqrt_w, solver=solver).value
 
-        # update eta
-        eta_n = X @ beta + offset_eta
-
-        # update any nuisance params (disp, overdisp)
-        disp_n, aux_n = family.update_nuisance(X, y, eta_n, disp_o, step_size, aux=aux_o)
-
-        # re-evaluate
-        likelihood_n = objective_fn(y, eta_n, disp_n, aux_n)
-        diff = likelihood_n - likelihood_o
-
-        params_stable = aux_o is None or (
-            jnp.isclose(aux_n, aux_o, rtol=tol, atol=0) & jnp.allclose(beta, beta_o, rtol=tol)
-        )
-        return likelihood_n, diff, num_iter + 1, beta, eta_n, disp_n, aux_n, params_stable
+        eta_new = X @ beta_new + offset
+        disp_new, aux_new = family.update_nuisance(X, y, eta_new, disp, step_size, aux=aux)
+        objective_new = objective_fn(eta_new, disp_new, aux_new)
+        diff = objective_new - objective
+        params_stable = True
+        if aux is not None:
+            # Before the first solve only the starting predictor is meaningful.
+            fit_stable = lax.cond(
+                num_iter == 0,
+                lambda: jnp.allclose(eta_new, eta, rtol=tol),
+                lambda: jnp.allclose(beta_new, beta, rtol=tol),
+            )
+            params_stable = fit_stable & jnp.isclose(aux_new, aux, rtol=tol, atol=0)
+        return objective_new, diff, num_iter + 1, beta_new, eta_new, disp_new, aux_new, params_stable
 
     def cond_fun(val: tuple):
         _, diff, num_iter, *_, params_stable = val
         return ((jnp.abs(diff) > tol) | jnp.logical_not(params_stable)) & (num_iter < max_iter)
 
-    init_beta = jnp.zeros(X.shape[1], dtype=X.dtype) if beta_init is None else beta_init
-    init_eta = (family.init_eta(y) if beta_init is None else X @ beta_init) + offset_eta
-    init_likelihood = objective_fn(y, init_eta, disp_init, aux_init)
-    init_tuple = (init_likelihood, jnp.inf, 0, init_beta, init_eta, disp_init, aux_init, True)
+    # The initial predictor need not lie in the design space. Only the
+    # weighted solve produces coefficients, so the loop needs a placeholder.
+    beta_placeholder = jnp.zeros(X.shape[1], dtype=X.dtype)
+    objective_init = objective_fn(eta_init, disp_init, aux_init)
+    initial = (objective_init, jnp.inf, 0, beta_placeholder, eta_init, disp_init, aux_init, True)
 
-    objective, objective_delta, num_iters, beta, eta, disp, aux, params_stable = lax.while_loop(
-        cond_fun, body_fun, init_tuple
+    objective, objective_delta, num_iters, beta, _, disp, aux, params_stable = lax.while_loop(
+        cond_fun, body_fun, initial
     )
     converged = params_stable & (jnp.abs(objective_delta) <= tol)
 
@@ -98,9 +95,9 @@ class IRLSFitter(AbstractFitter, strict=True):
     r"""Iteratively Reweighted Least Squares (IRLS) fit strategy.
 
     The default [`glmax.AbstractFitter`][] used by [`glmax.fit`][]. At each
-    iteration IRLS forms the adjusted response
+    iteration IRLS forms the offset-adjusted working response
 
-    $$z_i = \eta_i + s \cdot g'(\mu_i)(y_i - \mu_i)$$
+    $$z_i = (\eta_i - \mathrm{offset}_i) + s \cdot g'(\mu_i)(y_i - \mu_i)$$
 
     and solves the weighted normal equations
 
@@ -138,9 +135,11 @@ class IRLSFitter(AbstractFitter, strict=True):
           step. Defaults to `lx.Cholesky()`. Any `lx.AbstractLinearSolver`
           that handles symmetric positive-semidefinite systems works here.
         - `step_size`: IRLS update step-size multiplier. Defaults to `1.0`.
-        - `tol`: tolerance on absolute objective change and relative change
-          in jointly estimated coefficients and auxiliary parameters. Defaults to `1e-3`.
+        - `tol`: tolerance on absolute objective change. For joint estimation,
+          also check relative changes in the auxiliary parameter and coefficients
+          (the linear predictor on the first step). Defaults to `1e-3`.
         - `max_iter`: maximum number of IRLS iterations. Defaults to `1000`.
+          Zero returns the supplied coefficients or zeros with `converged=False`.
         """
         self.solver = solver
         self.step_size = step_size
@@ -182,12 +181,13 @@ class IRLSFitter(AbstractFitter, strict=True):
             if init.aux is not None:
                 aux_init = init.aux
 
+        eta_init = family.init_eta(y) if init is None else X @ init.beta + offset
         irls_state = _irls(
             X,
             y,
             family,
             self.solver,
-            None if init is None else init.beta,
+            eta_init,
             offset,
             disp_init,
             aux_init,
@@ -197,7 +197,11 @@ class IRLSFitter(AbstractFitter, strict=True):
         )
         beta, n_iter, converged, disp, aux, objective, objective_delta = irls_state
 
+        if self.max_iter == 0 and init is not None:
+            beta = init.beta
         eta = X @ beta + offset
+        if self.max_iter == 0:
+            objective = jnp.sum(family.negloglikelihood(y, eta, disp, aux))
         mu_fit, link_deriv, weight = family.calc_weight(eta, disp, aux)
         score_residual = (y - mu_fit) * link_deriv
         mu = family.response_mean(eta, disp, aux)

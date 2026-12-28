@@ -31,8 +31,8 @@ def _newton(
     y: Array,
     family: ExponentialDispersionFamily,
     solver: lx.AbstractLinearSolver,
-    beta_init: Array | None,
-    offset_eta: Array,
+    beta_init: Array,
+    offset: Array,
     disp_init: Array,
     aux_init: Array | None,
     max_iter: int = 200,
@@ -42,38 +42,34 @@ def _newton(
     armijo_factor: float = 0.5,
     armijo_max_steps: int = 30,
 ) -> _NewtonState:
-    """Fisher scoring Newton to solve a GLM."""
-    if not isinstance(solver, lx.QR | lx.SVD):
-        solver = lx.Normal(solver)
+    """Run Fisher scoring from an initial coefficient vector."""
     step_size = cast(Array, jnp.asarray(step_size))
 
-    def objective_fn(y_, eta_, disp_, aux_):
-        contribs = family.negloglikelihood(y_, eta_, disp_, aux_)
-        return jnp.sum(contribs)
+    def objective_fn(eta, disp, aux):
+        return jnp.sum(family.negloglikelihood(y, eta, disp, aux))
 
     def body_fun(val: tuple[Array, ...]):
-        likelihood_o, diff, num_iter, beta_o, eta_o, disp_o, aux_o, _ = val
+        objective, diff, num_iter, beta, eta, disp, aux, _ = val
 
-        # Compute GLM weights and residuals.
-        mu_k, g_deriv_k, weight_k = family.calc_weight(eta_o, disp_o, aux_o)
+        mu, g_deriv, weight = family.calc_weight(eta, disp, aux)
 
         # Newton direction: solve (X^T W X) delta = X^T [w * g'(mu) * (mu - y)].
         # Expressed as weighted normal equations: (W^{1/2} X)^T (W^{1/2} X) delta
         #   = (W^{1/2} X)^T (W^{1/2} r) where r = g'(mu) * (mu - y).
-        r = g_deriv_k * (mu_k - y)
+        r = g_deriv * (mu - y)
 
-        sqrt_w = jnp.sqrt(weight_k)
+        sqrt_w = jnp.sqrt(weight)
         A = lx.MatrixLinearOperator(X * sqrt_w[:, jnp.newaxis])
         b = r * sqrt_w
         delta_beta = lx.linear_solve(A, b, solver=solver).value
 
         # Directional derivative gradient^T delta for the Armijo condition.
         # gradient = X^T (w * r) = (X^T W X) delta, so this is a PSD quadratic form.
-        gradient = X.T @ (weight_k * r)
+        gradient = X.T @ (weight * r)
         grad_dot_delta = jnp.dot(gradient, delta_beta)
 
         def acceptable(s, obj):
-            return jnp.isfinite(obj) & (obj <= likelihood_o - armijo_c * s * grad_dot_delta)
+            return jnp.isfinite(obj) & (obj <= objective - armijo_c * s * grad_dot_delta)
 
         def armijo_cond(ls_val: tuple) -> Array:
             s, obj, step = ls_val
@@ -82,30 +78,31 @@ def _newton(
         def armijo_body(ls_val: tuple) -> tuple:
             s, _, step = ls_val
             s_new = s * armijo_factor
-            beta_try = beta_o - s_new * delta_beta
-            eta_try = X @ beta_try + offset_eta
-            obj_try = objective_fn(y, eta_try, disp_o, aux_o)
+            beta_try = beta - s_new * delta_beta
+            eta_try = X @ beta_try + offset
+            obj_try = objective_fn(eta_try, disp, aux)
             return s_new, obj_try, step + 1
 
         s0 = step_size
-        obj0 = objective_fn(y, X @ (beta_o - s0 * delta_beta) + offset_eta, disp_o, aux_o)
+        obj0 = objective_fn(X @ (beta - s0 * delta_beta) + offset, disp, aux)
         s, obj, _ = lax.while_loop(armijo_cond, armijo_body, (s0, obj0, 0))
 
         def accept():
-            beta_n = beta_o - s * delta_beta
-            eta_n = X @ beta_n + offset_eta
+            beta_new = beta - s * delta_beta
+            eta_new = X @ beta_new + offset
             # The coefficient line search can shrink near a stationary beta
             # while the nuisance parameters still need a full update.
-            disp_n, aux_n = family.update_nuisance(X, y, eta_n, disp_o, 1.0, aux=aux_o)
-            likelihood_n = objective_fn(y, eta_n, disp_n, aux_n)
-            params_stable = aux_o is None or (
-                jnp.isclose(aux_n, aux_o, rtol=tol, atol=0) & jnp.allclose(beta_n, beta_o, rtol=tol)
+            disp_new, aux_new = family.update_nuisance(X, y, eta_new, disp, 1.0, aux=aux)
+            objective_new = objective_fn(eta_new, disp_new, aux_new)
+            params_stable = aux is None or (
+                jnp.isclose(aux_new, aux, rtol=tol, atol=0) & jnp.allclose(beta_new, beta, rtol=tol)
             )
-            return likelihood_n, likelihood_n - likelihood_o, num_iter + 1, beta_n, eta_n, disp_n, aux_n, params_stable
+            diff_new = objective_new - objective
+            return objective_new, diff_new, num_iter + 1, beta_new, eta_new, disp_new, aux_new, params_stable
 
         def reject():
             # No valid objective change. Stop without reporting convergence.
-            return likelihood_o, jnp.full_like(diff, jnp.nan), num_iter + 1, beta_o, eta_o, disp_o, aux_o, True
+            return objective, jnp.full_like(diff, jnp.nan), num_iter + 1, beta, eta, disp, aux, True
 
         return lax.cond(acceptable(s, obj), accept, reject)
 
@@ -113,16 +110,12 @@ def _newton(
         _, diff, num_iter, *_, params_stable = val
         return ((jnp.abs(diff) > tol) | jnp.logical_not(params_stable)) & (num_iter < max_iter)
 
-    if beta_init is None:
-        # Project the family starting predictor into the design space.
-        target = family.init_eta(y) - offset_eta
-        beta_init = lx.linear_solve(lx.MatrixLinearOperator(X), target, solver=solver).value
-    init_eta = X @ beta_init + offset_eta
-    init_likelihood = objective_fn(y, init_eta, disp_init, aux_init)
-    init_tuple = (init_likelihood, jnp.inf, 0, beta_init, init_eta, disp_init, aux_init, True)
+    eta_init = X @ beta_init + offset
+    objective_init = objective_fn(eta_init, disp_init, aux_init)
+    initial = (objective_init, jnp.inf, 0, beta_init, eta_init, disp_init, aux_init, True)
 
     objective, objective_delta, num_iters, beta, _, disp, aux, params_stable = lax.while_loop(
-        cond_fun, body_fun, init_tuple
+        cond_fun, body_fun, initial
     )
     converged = params_stable & (jnp.abs(objective_delta) <= tol)
 
@@ -227,12 +220,20 @@ class NewtonFitter(AbstractFitter, strict=True):
             if init.aux is not None:
                 aux_init = init.aux
 
+        solver = self.solver if isinstance(self.solver, lx.QR | lx.SVD) else lx.Normal(self.solver)
+        if init is None:
+            # Project the full starting predictor onto the model X @ beta + offset.
+            target = family.init_eta(y) - offset
+            beta_init = lx.linear_solve(lx.MatrixLinearOperator(X), target, solver=solver).value
+        else:
+            beta_init = init.beta
+
         newton_state = _newton(
             X,
             y,
             family,
-            self.solver,
-            None if init is None else init.beta,
+            solver,
+            beta_init,
             offset,
             disp_init,
             aux_init,
