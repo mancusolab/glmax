@@ -267,12 +267,18 @@ class TestDevianceContribs:
         y = jnp.array([1e50], dtype=jnp.float64)
         mu = jnp.array([1e-50], dtype=jnp.float64)
         alpha = 0.5
-        r = 1.0 / alpha
         result = f.deviance_contribs(y, mu, aux=alpha)
-        mu_ = jnp.clip(mu, *f._bounds)
-        expected = 2.0 * (r * (jnp.log1p(mu_ / r) - jnp.log1p(y / r)) + xlogy(y, y) - xlogy(y, mu_))
         assert jnp.all(jnp.isfinite(result))
-        assert jnp.allclose(result, expected, rtol=1e-12, atol=1e-12)
+        assert jnp.all(result > 0)
+
+    def test_nb_deviance_is_twice_log_likelihood_ratio(self):
+        f = NegativeBinomial()
+        y = jnp.array([0.0, 2.0, 4.0, 8.0])
+        mu = jnp.array([0.5, 3.0, 6.0, 4.0])
+        r = 2.0
+        saturated = scipy.stats.nbinom.logpmf(y, r, r / (r + y))
+        fitted = scipy.stats.nbinom.logpmf(y, r, r / (r + mu))
+        assert jnp.allclose(f.deviance_contribs(y, mu, aux=1 / r), 2 * (saturated - fitted), atol=1e-12)
 
     @pytest.mark.parametrize("FamilyCls", [Binomial, Gamma])
     def test_deviance_contribs_nonnegative_binomial_gamma(self, FamilyCls):
@@ -869,7 +875,7 @@ class TestInverseGaussian:
         mu = jnp.array([1.1, 1.9, 1.4, 0.9, 1.3])
         eta = mu ** (-2.0)  # PowerLink(-2) inverse
         result_disp, result_aux = ig.update_nuisance(X, y, eta, disp=1.0)
-        expected = jnp.sum((y - mu) ** 2 / (mu**2 * y)) / (5 - 2)
+        expected = jnp.sum((y - mu) ** 2 / ig.variance(mu, disp=1.0)) / (5 - 2)
         assert jnp.allclose(result_disp, expected, atol=1e-10)
         assert result_aux is None
 
@@ -1020,3 +1026,24 @@ class TestBinomial:
         assert jnp.allclose(deviance, expected_deviance)
         assert jnp.allclose(gof.pearson_chi2, jnp.sum((y - result.mu) ** 2 / expected_variance))
         assert jnp.allclose(gof.deviance, jnp.sum(expected_deviance_contribs))
+
+
+@pytest.mark.parametrize(
+    "family",
+    [
+        cls(link(-2.0) if link is glmax.PowerLink else link())
+        for cls in _ALL_FAMILIES_INCLUDING_GAMMA
+        for link in cls._links
+    ]
+    + [Binomial(n_trials=5)],
+)
+def test_working_score_matches_likelihood_gradient(family):
+    binary = isinstance(family, Binomial)
+    mean = jnp.array([0.3, 0.55, 0.8]) if binary else jnp.array([0.5, 2.0, 3.0])
+    y = jnp.array([1.0, 0.0, 1.0]) if binary else jnp.array([1.0, 2.0, 4.0])
+    eta = family.glink(mean)
+    disp = 0.4 if isinstance(family, (Gaussian, Gamma, InverseGaussian)) else 1.0
+    aux = 0.5 if isinstance(family, NegativeBinomial) else None
+    mu, deriv, weight = family.calc_weight(eta, disp, aux)
+    gradient = jax.grad(lambda e: family.negloglikelihood(y, e, disp, aux).sum())(eta)
+    assert jnp.allclose(gradient, weight * deriv * (mu - y), rtol=1e-10, atol=1e-12)

@@ -860,9 +860,11 @@ class NegativeBinomial(ExponentialDispersionFamily):
         alpha = _resolve_aux(disp, aux)
         log_r = -jnp.log(alpha)
         r = jnp.exp(log_r)
-        # Compute log_mu in log-domain directly (glink is LogLink: inverse = exp(eta)).
-        # Clipping eta avoids exp() overflow before log(), keeping log_mu finite.
-        log_mu = jnp.clip(eta, jnp.log(self._bounds[0]), jnp.inf)
+        # Avoid exponentiating large predictors for the log link.
+        if isinstance(self.glink, LogLink):
+            log_mu = jnp.maximum(eta, jnp.log(self._bounds[0]))
+        else:
+            log_mu = jnp.log(jnp.clip(self.glink.inverse(eta), *self._bounds))
         log_mu_plus_r = jnp.logaddexp(log_mu, log_r)
         log_p = log_mu - log_mu_plus_r
         log1m_p = log_r - log_mu_plus_r
@@ -1060,7 +1062,7 @@ class NegativeBinomial(ExponentialDispersionFamily):
         r = 1.0 / alpha
         y_ = y
         mu_ = jnp.clip(mu, *self._bounds)
-        return 2.0 * (r * (jnp.log1p(mu_ / r) - jnp.log1p(y_ / r)) + xlogy(y_, y_) - xlogy(y_, mu_))
+        return 2.0 * ((y_ + r) * (jnp.log1p(mu_ / r) - jnp.log1p(y_ / r)) + xlogy(y_, y_) - xlogy(y_, mu_))
 
 
 class Gamma(ExponentialDispersionFamily):
@@ -1331,7 +1333,7 @@ class InverseGaussian(ExponentialDispersionFamily):
 
         Returns the Pearson chi-squared dispersion estimate:
 
-        $$\hat\phi = \frac{1}{n - p} \sum \frac{(y_i - \mu_i)^2}{\mu_i^2 y_i}$$
+        $$\hat\phi = \frac{1}{n - p} \sum \frac{(y_i - \mu_i)^2}{\mu_i^3}$$
 
         **Arguments:**
 
@@ -1350,7 +1352,7 @@ class InverseGaussian(ExponentialDispersionFamily):
         mu = jnp.clip(self.glink.inverse(eta), *self._bounds)
         n, p = X.shape
         df = jnp.maximum(n - p, 1)
-        return jnp.sum((y - mu) ** 2 / (mu**2 * y)) / df, None
+        return jnp.sum((y - mu) ** 2 / mu**3) / df, None
 
     def deviance_contribs(
         self,
