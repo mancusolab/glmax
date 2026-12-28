@@ -63,12 +63,14 @@ def _newton(
         b = r * sqrt_w
         delta_beta = lx.linear_solve(A, b, solver=solver).value
 
-        # Directional derivative gradient^T delta for the Armijo condition.
-        # gradient = X^T (w * r) = (X^T W X) delta, so this is a PSD quadratic form.
+        # We step along -delta_beta, so the predicted decrease at step s
+        # is s * gradient^T delta_beta = s * ||sqrt(W) X delta_beta||^2.
         gradient = X.T @ (weight * r)
         grad_dot_delta = jnp.dot(gradient, delta_beta)
 
         def acceptable(s, obj):
+            # With nuisance parameters fixed, Armijo requires a finite trial
+            # NLL that achieves at least armijo_c of the predicted decrease.
             return jnp.isfinite(obj) & (obj <= objective - armijo_c * s * grad_dot_delta)
 
         def armijo_cond(ls_val: tuple) -> Array:
@@ -93,6 +95,7 @@ def _newton(
             # The coefficient line search can shrink near a stationary beta
             # while the nuisance parameters still need a full update.
             disp_new, aux_new = family.update_nuisance(X, y, eta_new, disp, 1.0, aux=aux)
+            # The next line search needs the objective at the updated nuisance values.
             objective_new = objective_fn(eta_new, disp_new, aux_new)
             params_stable = aux is None or (
                 jnp.isclose(aux_new, aux, rtol=tol, atol=0) & jnp.allclose(beta_new, beta, rtol=tol)
@@ -101,9 +104,11 @@ def _newton(
             return objective_new, diff_new, num_iter + 1, beta_new, eta_new, disp_new, aux_new, params_stable
 
         def reject():
-            # No valid objective change. Stop without reporting convergence.
+            # Keep the previous fit. NaN makes both |diff| > tol and |diff| <= tol
+            # false, so the loop stops with converged=False.
             return objective, jnp.full_like(diff, jnp.nan), num_iter + 1, beta, eta, disp, aux, True
 
+        # The search can also stop because it ran out of backtracking steps.
         return lax.cond(acceptable(s, obj), accept, reject)
 
     def cond_fun(val: tuple) -> Array:

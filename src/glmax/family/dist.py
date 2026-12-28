@@ -991,6 +991,8 @@ class NegativeBinomial(ExponentialDispersionFamily):
         alpha = _resolve_aux(disp, aux)
         log_alpha = jnp.log(alpha)
         score, hess = self.log_alpha_score_and_hessian(X, y, eta, log_alpha)
+        # Nonpositive curvature can send Newton uphill. In that case subtract
+        # the gradient sign, keeping the division safe in both JAX branches.
         curvature = jnp.where(hess > 0, hess, 1.0)
         direction = jnp.where(hess > 0, jnp.clip(score / curvature, -1.0, 1.0), jnp.sign(score))
         baseline = jnp.sum(self.negloglikelihood(y, eta, aux=alpha))

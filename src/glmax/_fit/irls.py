@@ -51,6 +51,7 @@ def _irls(
     def body_fun(val: tuple[Array, ...]):
         objective, _, num_iter, beta, eta, disp, aux, _ = val
         mu, g_deriv, weight = family.calc_weight(eta, disp, aux)
+        # The weighted solve targets X @ beta, so remove the known offset from eta.
         z = (eta - offset) + step_size * g_deriv * (y - mu)
 
         # Scale rows directly to avoid materializing a diagonal weight matrix.
@@ -62,6 +63,7 @@ def _irls(
         disp_new, aux_new = family.update_nuisance(X, y, eta_new, disp, step_size, aux=aux)
         objective_new = objective_fn(eta_new, disp_new, aux_new)
         diff = objective_new - objective
+        # Near the Poisson limit, log alpha can move substantially on a nearly flat likelihood.
         params_stable = True
         if aux is not None:
             # Before the first solve only the starting predictor is meaningful.
