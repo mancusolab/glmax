@@ -244,6 +244,11 @@ class ExponentialDispersionFamily(eqx.Module):
         return self.glink.inverse(eta)
 
     def init_eta(self, y: Array) -> Array:
+        """Return the starting linear predictor on the link scale.
+
+        The response already reflects any exposure. Use this predictor
+        directly without adding the offset again.
+        """
         return self.glink((y + y.mean()) / 2)
 
     def update_nuisance(
@@ -591,6 +596,7 @@ class Binomial(ExponentialDispersionFamily):
         return mu * (1 - mu / self.n_trials)
 
     def init_eta(self, y: Array) -> Array:
+        """Estimate the complete linear predictor from smoothed success proportions."""
         return self.glink((y + 0.5) / (self.n_trials + 1.0))
 
     def sample(

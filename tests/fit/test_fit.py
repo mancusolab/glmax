@@ -802,3 +802,30 @@ def test_float32_fit(fitter):
     fitted = glmax.fit(Poisson(), jnp.ones((4, 1), dtype=y.dtype), y, fitter=fitter)
     assert fitted.converged
     assert_allclose(fitted.mu, 3.0, rtol=1e-5)
+
+
+def test_irls_first_step_uses_complete_starting_predictor():
+    y = jnp.array([1.0, 2.0, 3.0, 6.0])
+    offset = jnp.log(jnp.array([0.5, 1.0, 2.0, 10.0]))
+    X = jnp.ones((y.size, 1))
+    fitted = glmax.fit(Poisson(), X, y, offset=offset, fitter=IRLSFitter(max_iter=1))
+
+    # Poisson with a log link has working weights equal to the starting means.
+    mu = (y + y.mean()) / 2
+    z = jnp.log(mu) - offset + (y - mu) / mu
+    beta = jnp.average(z, weights=mu)
+    assert fitted.num_iters == 1
+    assert_allclose(fitted.beta, [beta])
+    assert_allclose(fitted.eta, beta + offset)
+
+
+@pytest.mark.parametrize("init", [None, Params(jnp.array([2.0]), jnp.array(1.0), None)])
+def test_irls_zero_iterations_reports_objective_at_returned_coefficients(init):
+    family = Poisson()
+    y = jnp.array([1.0, 2.0, 3.0, 6.0])
+    X = jnp.ones((y.size, 1))
+    fitted = glmax.fit(family, X, y, offset=0.5, init=init, fitter=IRLSFitter(max_iter=0))
+    assert fitted.num_iters == 0
+    assert not fitted.converged
+    assert_allclose(fitted.beta, jnp.zeros(1) if init is None else init.beta)
+    assert_allclose(fitted.objective, family.negloglikelihood(y, X @ fitted.beta + 0.5).sum())
