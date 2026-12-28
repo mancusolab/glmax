@@ -794,9 +794,8 @@ class Poisson(ExponentialDispersionFamily):
         Non-negative deviance contributions, shape `(n,)`.
         """
         del disp, aux
-        y_ = y
-        mu_ = jnp.clip(mu, *self._bounds)
-        return 2.0 * (xlogy(y_, y_) - xlogy(y_, mu_) - (y_ - mu_))
+        mu = jnp.clip(mu, *self._bounds)
+        return 2.0 * (xlogy(y, y) - xlogy(y, mu) - (y - mu))
 
 
 class NegativeBinomial(ExponentialDispersionFamily):
@@ -836,21 +835,15 @@ class NegativeBinomial(ExponentialDispersionFamily):
     ) -> Array:
         r"""Negative-binomial negative log-likelihood contributions.
 
-        Uses $r = 1/\alpha$ and the log-probability parameterization to avoid
-        catastrophic cancellation for large counts. Here $\alpha$ is the
-        overdispersion parameter and $r = 1 / \alpha$ is the corresponding
-        count-shape parameter.
-
-        **Precondition:** NB uses `aux` as `alpha > 0` and fixes `disp = 1.0`.
-        When `aux` is omitted, the legacy `disp` carrier is still accepted
-        during the phase transition and validated as the positive, finite
-        `alpha` value.
+        Compute log probabilities with shape $r = 1/\alpha$ and mean
+        $\mu = g^{-1}(\eta)$. The log link allows direct use of $\eta$
+        as $\log\mu$ even when $\exp(\eta)$ would overflow.
 
         **Arguments:**
 
         - `y`: count responses, shape `(n,)`.
         - `eta`: linear predictor, shape `(n,)`.
-        - `disp`: fixed at `1.0`; ignored when `aux` is provided.
+        - `disp`: fixed at `1.0` in fits. Used as the legacy alpha value if `aux` is omitted.
         - `aux`: overdispersion $\alpha > 0$, scalar.
 
         **Returns:**
@@ -860,7 +853,6 @@ class NegativeBinomial(ExponentialDispersionFamily):
         alpha = _resolve_aux(disp, aux)
         log_r = -jnp.log(alpha)
         r = jnp.exp(log_r)
-        # Avoid exponentiating large predictors for the log link.
         if isinstance(self.glink, LogLink):
             log_mu = jnp.maximum(eta, jnp.log(self._bounds[0]))
         else:
@@ -930,7 +922,7 @@ class NegativeBinomial(ExponentialDispersionFamily):
 
         _alpha_score = jax.grad(_ll)
         _alpha_hess = jax.hessian(_ll)
-        return _alpha_score(alpha), _alpha_hess(alpha)  # .reshape((1,))
+        return _alpha_score(alpha), _alpha_hess(alpha)
 
     def log_alpha_score_and_hessian(self, X: Array, y: Array, eta: Array, log_alpha: Scalar) -> tuple[Array, Array]:
         r"""Gradient and Hessian of the summed negative log-likelihood w.r.t. $\log\alpha$.
@@ -958,7 +950,7 @@ class NegativeBinomial(ExponentialDispersionFamily):
         _alpha_score = jax.grad(_ll)
         _alpha_hess = jax.hessian(_ll)
 
-        return _alpha_score(log_alpha), _alpha_hess(log_alpha)  # .reshape((1,))
+        return _alpha_score(log_alpha), _alpha_hess(log_alpha)
 
     def update_nuisance(
         self,
@@ -1060,9 +1052,9 @@ class NegativeBinomial(ExponentialDispersionFamily):
         """
         alpha = _resolve_aux(disp, aux)
         r = 1.0 / alpha
-        y_ = y
-        mu_ = jnp.clip(mu, *self._bounds)
-        return 2.0 * ((y_ + r) * (jnp.log1p(mu_ / r) - jnp.log1p(y_ / r)) + xlogy(y_, y_) - xlogy(y_, mu_))
+        mu = jnp.clip(mu, *self._bounds)
+        log_ratio = jnp.log1p(mu / r) - jnp.log1p(y / r)
+        return 2.0 * ((y + r) * log_ratio + xlogy(y, y) - xlogy(y, mu))
 
 
 class Gamma(ExponentialDispersionFamily):
@@ -1229,10 +1221,8 @@ class Gamma(ExponentialDispersionFamily):
         Non-negative deviance contributions, shape `(n,)`.
         """
         del disp, aux
-        y_ = y
-        mu_ = mu
-        r_ = (y_ - mu_) / mu_
-        return 2.0 * (r_ - jnp.log1p(r_))
+        relative_residual = (y - mu) / mu
+        return 2.0 * (relative_residual - jnp.log1p(relative_residual))
 
 
 class InverseGaussian(ExponentialDispersionFamily):
@@ -1329,9 +1319,7 @@ class InverseGaussian(ExponentialDispersionFamily):
         step_size: Scalar = 1.0,
         aux: Scalar | None = None,
     ) -> tuple[Array, None]:
-        r"""Pearson dispersion estimator for Inverse-Gaussian.
-
-        Returns the Pearson chi-squared dispersion estimate:
+        r"""Estimate Inverse Gaussian dispersion from the Pearson chi-squared statistic.
 
         $$\hat\phi = \frac{1}{n - p} \sum \frac{(y_i - \mu_i)^2}{\mu_i^3}$$
 

@@ -61,6 +61,26 @@ class TestBounds:
 
 
 class TestCalcWeight:
+    @pytest.mark.parametrize(
+        "family",
+        [
+            pytest.param(cls(link(-2.0) if link is glmax.PowerLink else link()), id=f"{cls.__name__}-{link.__name__}")
+            for cls in _ALL_FAMILIES_INCLUDING_GAMMA
+            for link in cls._links
+        ]
+        + [pytest.param(Binomial(n_trials=5), id="GroupedBinomial-LogitLink")],
+    )
+    def test_working_weights_match_nll_gradient(self, family):
+        is_binomial = isinstance(family, Binomial)
+        link_input = jnp.array([0.3, 0.55, 0.8]) if is_binomial else jnp.array([0.5, 2.0, 3.0])
+        y = jnp.array([1.0, 0.0, 1.0]) if is_binomial else jnp.array([1.0, 2.0, 4.0])
+        eta = family.glink(link_input)
+        disp = 0.4 if isinstance(family, (Gaussian, Gamma, InverseGaussian)) else 1.0
+        aux = 0.5 if isinstance(family, NegativeBinomial) else None
+        mu, deriv, weight = family.calc_weight(eta, disp, aux)
+        gradient = jax.grad(lambda e: family.negloglikelihood(y, e, disp, aux).sum())(eta)
+        assert jnp.allclose(gradient, weight * deriv * (mu - y), rtol=1e-10, atol=1e-12)
+
     def test_gaussian_calc_weight_two_args_returns_three_tuple(self):
         f = Gaussian()
         eta = jnp.zeros(5)
@@ -70,18 +90,18 @@ class TestCalcWeight:
     def test_gaussian_calc_weight_shapes(self):
         f = Gaussian()
         eta = jnp.zeros(5)
-        mu, variance, weight = f.calc_weight(eta, 1.0)
+        mu, deriv, weight = f.calc_weight(eta, 1.0)
         assert mu.shape == (5,)
-        assert variance.shape == (5,)
+        assert deriv.shape == (5,)
         assert weight.shape == (5,)
 
     @pytest.mark.parametrize(("FamilyCls", "disp", "aux"), _SPLIT_FAMILY_CASES)
     def test_all_families_calc_weight_split_disp_aux(self, FamilyCls, disp, aux):
         f = FamilyCls()
         eta = jnp.zeros(5)
-        mu, variance, weight = f.calc_weight(eta, disp=disp, aux=aux)
+        mu, deriv, weight = f.calc_weight(eta, disp=disp, aux=aux)
         assert mu.shape == (5,)
-        assert variance.shape == (5,)
+        assert deriv.shape == (5,)
         assert weight.shape == (5,)
 
     def test_calc_weight_four_args_raises_type_error(self):
@@ -1026,24 +1046,3 @@ class TestBinomial:
         assert jnp.allclose(deviance, expected_deviance)
         assert jnp.allclose(gof.pearson_chi2, jnp.sum((y - result.mu) ** 2 / expected_variance))
         assert jnp.allclose(gof.deviance, jnp.sum(expected_deviance_contribs))
-
-
-@pytest.mark.parametrize(
-    "family",
-    [
-        cls(link(-2.0) if link is glmax.PowerLink else link())
-        for cls in _ALL_FAMILIES_INCLUDING_GAMMA
-        for link in cls._links
-    ]
-    + [Binomial(n_trials=5)],
-)
-def test_working_score_matches_likelihood_gradient(family):
-    binary = isinstance(family, Binomial)
-    mean = jnp.array([0.3, 0.55, 0.8]) if binary else jnp.array([0.5, 2.0, 3.0])
-    y = jnp.array([1.0, 0.0, 1.0]) if binary else jnp.array([1.0, 2.0, 4.0])
-    eta = family.glink(mean)
-    disp = 0.4 if isinstance(family, (Gaussian, Gamma, InverseGaussian)) else 1.0
-    aux = 0.5 if isinstance(family, NegativeBinomial) else None
-    mu, deriv, weight = family.calc_weight(eta, disp, aux)
-    gradient = jax.grad(lambda e: family.negloglikelihood(y, e, disp, aux).sum())(eta)
-    assert jnp.allclose(gradient, weight * deriv * (mu - y), rtol=1e-10, atol=1e-12)
