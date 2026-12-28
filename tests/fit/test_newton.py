@@ -249,3 +249,20 @@ def test_newton_fitter_via_glmax_fit():
     assert isinstance(fitted, FittedGLM)
     assert bool(fitted.converged)
     assert fitted.params.beta.shape == (X.shape[1],)
+
+
+def test_newton_gaussian_warm_start_uses_initial_coefficients():
+    y = jnp.array([1.0, 2.0, 3.0, 6.0])
+    init = glmax.Params(beta=jnp.array([6.0]), disp=jnp.array(1.0), aux=None)
+    fitted = glmax.fit(Gaussian(), jnp.ones((4, 1)), y, init=init, fitter=NewtonFitter())
+    assert fitted.converged
+    assert_allclose(fitted.beta, [3.0])
+    assert_allclose(fitted.params.disp, y.var(ddof=1))
+
+
+def test_newton_inverse_gaussian_intercept():
+    y = jnp.array([1.0, 2.0, 3.0, 6.0])
+    fitted = glmax.fit(glmax.InverseGaussian(), jnp.ones((4, 1)), y, fitter=NewtonFitter())
+    assert fitted.converged
+    assert_allclose(fitted.mu, y.mean(), rtol=1e-5)
+    assert_allclose(fitted.params.disp, y.var(ddof=1) / y.mean() ** 3, rtol=1e-5)

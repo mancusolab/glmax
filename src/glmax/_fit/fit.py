@@ -10,7 +10,7 @@ import lineax as lx
 from jax import Array
 from jaxtyping import ArrayLike
 
-from .._misc import inexact_asarray
+from .._misc import default_floating_dtype, inexact_asarray
 from ..family import ExponentialDispersionFamily
 from .irls import IRLSFitter
 from .types import (
@@ -168,9 +168,10 @@ def fit(
     r"""Fit a GLM to observed data and return a fitted noun.
 
     This is the canonical `fit` grammar verb. It is `@eqx.filter_jit`-wrapped;
-    the fitter strategy is treated as static structure under JIT. The returned
-    value is a [`glmax.FittedGLM`][] noun that binds the family and the full
-    [`glmax.FitResult`][] contract.
+    the fitter strategy is treated as static structure under JIT. Inputs and
+    warm starts use the default JAX floating-point precision (float64 with
+    x64 enabled). The returned [`glmax.FittedGLM`][] binds the family and
+    the full [`glmax.FitResult`][] contract.
 
     Differentiation is supported via a registered `custom_jvp` rule based on
     the Implicit Function Theorem: at convergence the score is zero, so the
@@ -209,13 +210,11 @@ def fit(
     if not isinstance(fitter, AbstractFitter):
         raise TypeError("fit(...) expects `fitter` to be an AbstractFitter instance.")
 
-    # ensure things are in inexact numerical space.
-    X = cast(Array, inexact_asarray(X))
-    y = cast(Array, inexact_asarray(y))
-    if offset is None:
-        offset = jnp.zeros_like(y)
-    else:
-        offset = cast(Array, inexact_asarray(offset))
+    # Keep loop carries and custom JVP inputs at the same precision.
+    dtype = default_floating_dtype()
+    X = jnp.asarray(X, dtype=dtype)
+    y = jnp.asarray(y, dtype=dtype)
+    offset = jnp.zeros_like(y) if offset is None else jnp.asarray(offset, dtype=dtype)
 
     if X.ndim != 2:
         raise ValueError("X must be rank-2 with shape (n, p).")
@@ -237,7 +236,11 @@ def fit(
 
     if init is not None:
         _, default_aux = family.init_nuisance()
-        init = Params(beta=init.beta, disp=init.disp, aux=None if default_aux is None else init.aux)
+        init = Params(
+            beta=jnp.asarray(init.beta, dtype=dtype),
+            disp=jnp.asarray(init.disp, dtype=dtype),
+            aux=None if default_aux is None or init.aux is None else jnp.asarray(init.aux, dtype=dtype),
+        )
 
     return _fit_core(X, y, offset, family=family, init=init, fitter=fitter)
 

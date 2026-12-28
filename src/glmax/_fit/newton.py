@@ -31,8 +31,8 @@ def _newton(
     y: Array,
     family: ExponentialDispersionFamily,
     solver: lx.AbstractLinearSolver,
-    eta: Array,
-    offset_eta: Array,
+    beta_init: Array,
+    offset: Array,
     disp_init: Array,
     aux_init: Array | None,
     max_iter: int = 200,
@@ -42,41 +42,30 @@ def _newton(
     armijo_factor: float = 0.5,
     armijo_max_steps: int = 30,
 ) -> _NewtonState:
-    """Fisher scoring Newton to solve a GLM."""
-    _, p = X.shape
-    # Xop = lx.MatrixLinearOperator(X)
-    if not isinstance(solver, lx.QR | lx.SVD):
-        solver = lx.Normal(solver)
+    """Run Fisher scoring from an initial coefficient vector."""
     step_size = cast(Array, jnp.asarray(step_size))
 
-    def objective_fn(y_, eta_, disp_, aux_):
-        contribs = family.negloglikelihood(y_, eta_, disp_, aux_)
-        return jnp.sum(contribs)
+    def objective_fn(eta, disp, aux):
+        return jnp.sum(family.negloglikelihood(y, eta, disp, aux))
 
     def body_fun(val: tuple[Array, ...]):
-        likelihood_o, diff, num_iter, beta_o, eta_o, disp_o, aux_o = val
+        objective, _, num_iter, beta, eta, disp, aux = val
 
-        # Compute GLM weights and residuals.
-        mu_k, g_deriv_k, weight_k = family.calc_weight(eta_o, disp_o, aux_o)
+        mu, g_deriv, weight = family.calc_weight(eta, disp, aux)
 
         # Newton direction: solve (X^T W X) delta = X^T [w * g'(mu) * (mu - y)].
         # Expressed as weighted normal equations: (W^{1/2} X)^T (W^{1/2} X) delta
         #   = (W^{1/2} X)^T (W^{1/2} r) where r = g'(mu) * (mu - y).
-        r = g_deriv_k * (mu_k - y)
+        r = g_deriv * (mu - y)
 
-        # TODO: lineax has a bug atm that converts Woh into n x n matrix which dramatically slows things down
-        # workaround is the below fix. will stay in place until addressed in lineax.
-        # Wh = lx.DiagonalLinearOperator(jnp.sqrt(weight_k))
-        # A = Wh @ Xop
-        # b = Wh.mv(r)
-        sqrt_w = jnp.sqrt(weight_k)
+        sqrt_w = jnp.sqrt(weight)
         A = lx.MatrixLinearOperator(X * sqrt_w[:, jnp.newaxis])
         b = r * sqrt_w
         delta_beta = lx.linear_solve(A, b, solver=solver).value
 
         # Directional derivative gradient^T delta for the Armijo condition.
         # gradient = X^T (w * r) = (X^T W X) delta, so this is a PSD quadratic form.
-        gradient = X.T @ (weight_k * r)
+        gradient = X.T @ (weight * r)
         grad_dot_delta = jnp.dot(gradient, delta_beta)
 
         # Backtracking Armijo line search.
@@ -84,42 +73,41 @@ def _newton(
         def armijo_cond(ls_val: tuple) -> Array:
             s, obj, step = ls_val
             return jnp.logical_and(
-                obj > likelihood_o - armijo_c * s * grad_dot_delta,
+                obj > objective - armijo_c * s * grad_dot_delta,
                 step < armijo_max_steps,
             )
 
         def armijo_body(ls_val: tuple) -> tuple:
             s, _, step = ls_val
             s_new = s * armijo_factor
-            beta_try = beta_o - s_new * delta_beta
-            eta_try = X @ beta_try + offset_eta
-            obj_try = objective_fn(y, eta_try, disp_o, aux_o)
+            beta_try = beta - s_new * delta_beta
+            eta_try = X @ beta_try + offset
+            obj_try = objective_fn(eta_try, disp, aux)
             return s_new, obj_try, step + 1
 
         s0 = step_size
-        obj0 = objective_fn(y, X @ (beta_o - s0 * delta_beta) + offset_eta, disp_o, aux_o)
-        s, likelihood_n, _ = lax.while_loop(armijo_cond, armijo_body, (s0, obj0, 0))
+        obj0 = objective_fn(X @ (beta - s0 * delta_beta) + offset, disp, aux)
+        s, _, _ = lax.while_loop(armijo_cond, armijo_body, (s0, obj0, 0))
 
-        beta_n = beta_o - s * delta_beta
-        eta_n = X @ beta_n + offset_eta
+        beta_new = beta - s * delta_beta
+        eta_new = X @ beta_new + offset
 
-        disp_n, aux_n = family.update_nuisance(X, y, eta_n, disp_o, s, aux=aux_o)
-        diff_n = likelihood_n - likelihood_o
+        disp_new, aux_new = family.update_nuisance(X, y, eta_new, disp, s, aux=aux)
+        objective_new = objective_fn(eta_new, disp_new, aux_new)
+        diff = objective_new - objective
 
-        return likelihood_n, diff_n, num_iter + 1, beta_n, eta_n, disp_n, aux_n
+        return objective_new, diff, num_iter + 1, beta_new, eta_new, disp_new, aux_new
 
     def cond_fun(val: tuple) -> Array:
         _, diff, num_iter, *_ = val
-        return jnp.logical_and(jnp.fabs(diff) > tol, num_iter <= max_iter)
+        return jnp.logical_and(jnp.fabs(diff) > tol, num_iter < max_iter)
 
-    init_beta = jnp.zeros((p,))
-    init_eta_ = eta + offset_eta
-    disp_init_ = jnp.asarray(disp_init)
-    init_likelihood = objective_fn(y, init_eta_, disp_init_, aux_init)
-    init_tuple = (init_likelihood, jnp.inf, 0, init_beta, init_eta_, disp_init_, aux_init)
+    eta_init = X @ beta_init + offset
+    objective_init = objective_fn(eta_init, disp_init, aux_init)
+    initial = (objective_init, jnp.inf, 0, beta_init, eta_init, disp_init, aux_init)
 
-    objective, objective_delta, num_iters, beta, _, disp, aux = lax.while_loop(cond_fun, body_fun, init_tuple)
-    converged = jnp.logical_and(jnp.fabs(objective_delta) < tol, num_iters <= max_iter)
+    objective, objective_delta, num_iters, beta, _, disp, aux = lax.while_loop(cond_fun, body_fun, initial)
+    converged = jnp.fabs(objective_delta) <= tol
 
     return _NewtonState(beta, num_iters, converged, disp, aux, objective, objective_delta)
 
@@ -214,22 +202,26 @@ class NewtonFitter(AbstractFitter, strict=True):
         [`glmax.FitResult`][] with converged parameters, fit artifacts, and
         convergence metadata.
         """
-        default_disp, default_aux = family.init_nuisance()
+        disp_init, aux_init = family.init_nuisance()
         if init is not None:
-            disp_init = jnp.asarray(init.disp)
-            aux_init = jnp.asarray(init.aux) if init.aux is not None else default_aux
-            init_eta = X @ jnp.asarray(init.beta) + offset
+            disp_init = init.disp
+            if init.aux is not None:
+                aux_init = init.aux
+
+        solver = self.solver if isinstance(self.solver, lx.QR | lx.SVD) else lx.Normal(self.solver)
+        if init is None:
+            # Project the full starting predictor onto the model X @ beta + offset.
+            target = family.init_eta(y) - offset
+            beta_init = lx.linear_solve(lx.MatrixLinearOperator(X), target, solver=solver).value
         else:
-            disp_init = default_disp
-            aux_init = default_aux
-            init_eta = family.init_eta(y)
+            beta_init = init.beta
 
         newton_state = _newton(
             X,
             y,
             family,
-            self.solver,
-            init_eta,
+            solver,
+            beta_init,
             offset,
             disp_init,
             aux_init,
