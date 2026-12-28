@@ -829,3 +829,16 @@ def test_irls_zero_iterations_reports_objective_at_returned_coefficients(init):
     assert not fitted.converged
     assert_allclose(fitted.beta, jnp.zeros(1) if init is None else init.beta)
     assert_allclose(fitted.objective, family.negloglikelihood(y, X @ fitted.beta + 0.5).sum())
+
+
+def test_irls_joint_warm_start_converges_in_one_step_at_optimum():
+    family = NegativeBinomial()
+    y = jnp.array([0.0, 1.0, 1.0, 10.0])
+    X = jnp.ones((y.size, 1))
+    offset = jnp.log(2.0)
+    fitted = glmax.fit(family, X, y, offset=offset)
+    assert fitted.converged
+    warm = glmax.fit(family, X, y, offset=offset, init=fitted.params, fitter=IRLSFitter(max_iter=1))
+    assert_allclose(warm.beta, fitted.beta, atol=1e-7)
+    assert_allclose(warm.params.aux, fitted.params.aux, rtol=1e-5)
+    assert warm.converged

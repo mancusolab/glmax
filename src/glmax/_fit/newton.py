@@ -49,7 +49,7 @@ def _newton(
         return jnp.sum(family.negloglikelihood(y, eta, disp, aux))
 
     def body_fun(val: tuple[Array, ...]):
-        objective, _, num_iter, beta, eta, disp, aux = val
+        objective, diff, num_iter, beta, eta, disp, aux, _ = val
 
         mu, g_deriv, weight = family.calc_weight(eta, disp, aux)
 
@@ -63,19 +63,19 @@ def _newton(
         b = r * sqrt_w
         delta_beta = lx.linear_solve(A, b, solver=solver).value
 
-        # Directional derivative gradient^T delta for the Armijo condition.
-        # gradient = X^T (w * r) = (X^T W X) delta, so this is a PSD quadratic form.
+        # We step along -delta_beta, so the predicted decrease at step s
+        # is s * gradient^T delta_beta = s * ||sqrt(W) X delta_beta||^2.
         gradient = X.T @ (weight * r)
         grad_dot_delta = jnp.dot(gradient, delta_beta)
 
-        # Backtracking Armijo line search.
-        # Condition: f(beta - s * delta) <= f(beta) - c * s * gradient^T delta.
+        def acceptable(s, obj):
+            # With nuisance parameters fixed, Armijo requires a finite trial
+            # NLL that achieves at least armijo_c of the predicted decrease.
+            return jnp.isfinite(obj) & (obj <= objective - armijo_c * s * grad_dot_delta)
+
         def armijo_cond(ls_val: tuple) -> Array:
             s, obj, step = ls_val
-            return jnp.logical_and(
-                obj > objective - armijo_c * s * grad_dot_delta,
-                step < armijo_max_steps,
-            )
+            return ~acceptable(s, obj) & (step < armijo_max_steps)
 
         def armijo_body(ls_val: tuple) -> tuple:
             s, _, step = ls_val
@@ -87,27 +87,42 @@ def _newton(
 
         s0 = step_size
         obj0 = objective_fn(X @ (beta - s0 * delta_beta) + offset, disp, aux)
-        s, _, _ = lax.while_loop(armijo_cond, armijo_body, (s0, obj0, 0))
+        s, obj, _ = lax.while_loop(armijo_cond, armijo_body, (s0, obj0, 0))
 
-        beta_new = beta - s * delta_beta
-        eta_new = X @ beta_new + offset
+        def accept():
+            beta_new = beta - s * delta_beta
+            eta_new = X @ beta_new + offset
+            # The coefficient line search can shrink near a stationary beta
+            # while the nuisance parameters still need a full update.
+            disp_new, aux_new = family.update_nuisance(X, y, eta_new, disp, 1.0, aux=aux)
+            # The next line search needs the objective at the updated nuisance values.
+            objective_new = objective_fn(eta_new, disp_new, aux_new)
+            params_stable = aux is None or (
+                jnp.isclose(aux_new, aux, rtol=tol, atol=0) & jnp.allclose(beta_new, beta, rtol=tol)
+            )
+            diff_new = objective_new - objective
+            return objective_new, diff_new, num_iter + 1, beta_new, eta_new, disp_new, aux_new, params_stable
 
-        disp_new, aux_new = family.update_nuisance(X, y, eta_new, disp, s, aux=aux)
-        objective_new = objective_fn(eta_new, disp_new, aux_new)
-        diff = objective_new - objective
+        def reject():
+            # Keep the previous fit. NaN makes both |diff| > tol and |diff| <= tol
+            # false, so the loop stops with converged=False.
+            return objective, jnp.full_like(diff, jnp.nan), num_iter + 1, beta, eta, disp, aux, True
 
-        return objective_new, diff, num_iter + 1, beta_new, eta_new, disp_new, aux_new
+        # The search can also stop because it ran out of backtracking steps.
+        return lax.cond(acceptable(s, obj), accept, reject)
 
     def cond_fun(val: tuple) -> Array:
-        _, diff, num_iter, *_ = val
-        return jnp.logical_and(jnp.fabs(diff) > tol, num_iter < max_iter)
+        _, diff, num_iter, *_, params_stable = val
+        return ((jnp.abs(diff) > tol) | jnp.logical_not(params_stable)) & (num_iter < max_iter)
 
     eta_init = X @ beta_init + offset
     objective_init = objective_fn(eta_init, disp_init, aux_init)
-    initial = (objective_init, jnp.inf, 0, beta_init, eta_init, disp_init, aux_init)
+    initial = (objective_init, jnp.inf, 0, beta_init, eta_init, disp_init, aux_init, True)
 
-    objective, objective_delta, num_iters, beta, _, disp, aux = lax.while_loop(cond_fun, body_fun, initial)
-    converged = jnp.fabs(objective_delta) <= tol
+    objective, objective_delta, num_iters, beta, _, disp, aux, params_stable = lax.while_loop(
+        cond_fun, body_fun, initial
+    )
+    converged = params_stable & (jnp.abs(objective_delta) <= tol)
 
     return _NewtonState(beta, num_iters, converged, disp, aux, objective, objective_delta)
 
@@ -126,9 +141,11 @@ class NewtonFitter(AbstractFitter, strict=True):
     backtracking Armijo: starting from `step_size` and shrinking by
     `armijo_factor` until the sufficient-decrease condition holds.
 
-    Compared to [`glmax.IRLSFitter`][], `NewtonFitter` takes fewer outer
-    iterations on problems where the IRLS fixed-step update overshoots — in
-    particular with non-canonical links or near-boundary means.
+    **Failure Modes:**
+
+    If no finite trial satisfies the Armijo condition after 30 reductions,
+    the fit retains the previous parameters and objective, with
+    `converged=False` and `objective_delta=NaN`.
     """
 
     solver: lx.AbstractLinearSolver
@@ -157,8 +174,8 @@ class NewtonFitter(AbstractFitter, strict=True):
         - `step_size`: initial trial step size for the Armijo line search.
           Defaults to `1.0` (pure Newton step). Shrunk geometrically by
           `armijo_factor` until sufficient decrease is satisfied.
-        - `tol`: convergence tolerance on the objective change between
-          consecutive iterations. Defaults to `1e-6`.
+        - `tol`: tolerance on absolute objective change and relative change
+          in jointly estimated coefficients and auxiliary parameters. Defaults to `1e-6`.
         - `max_iter`: maximum number of Newton iterations. Defaults to `200`.
         - `armijo_c`: sufficient-decrease constant $c$ in the Armijo condition
           $f(\beta - s\Delta\beta) \leq f(\beta) - cs \cdot \nabla f^\top
@@ -186,7 +203,7 @@ class NewtonFitter(AbstractFitter, strict=True):
 
         Each iteration computes the full Newton step using the Fisher
         information matrix, then uses backtracking Armijo to find a step size
-        that guarantees sufficient decrease in the negative log-likelihood.
+        that gives sufficient decrease at fixed nuisance parameters.
 
         **Arguments:**
 

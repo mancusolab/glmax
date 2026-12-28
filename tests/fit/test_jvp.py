@@ -115,3 +115,17 @@ def test_fit_grad_gaussian_matches_analytical():
     # grad of sum(beta) = ones @ (X^T X)^{-1} X^T
     expected = jnp.ones(2) @ jnp.linalg.solve(X.T @ X, X.T)
     assert jnp.allclose(g, expected, atol=1e-4)
+
+
+@pytest.mark.parametrize("fitter", [glmax.IRLSFitter(), glmax.NewtonFitter()])
+def test_negative_binomial_alpha_sensitivity_at_optimum(fitter):
+    X = jnp.ones((4, 1))
+    y = jnp.array([0.0, 1.0, 1.0, 10.0])
+
+    def alpha(counts):
+        return glmax.fit(glmax.NegativeBinomial(), X, counts, fitter=fitter).params.aux
+
+    # Use the continuous extension of the likelihood for the last count.
+    h = 1e-3
+    expected = (alpha(y.at[-1].add(h)) - alpha(y.at[-1].add(-h))) / (2 * h)
+    assert jnp.allclose(jax.grad(alpha)(y)[-1], expected, rtol=1e-3)

@@ -49,33 +49,46 @@ def _irls(
         return jnp.sum(family.negloglikelihood(y, eta, disp, aux))
 
     def body_fun(val: tuple[Array, ...]):
-        objective, _, num_iter, _, eta, disp, aux = val
+        objective, _, num_iter, beta, eta, disp, aux, _ = val
         mu, g_deriv, weight = family.calc_weight(eta, disp, aux)
+        # The weighted solve targets X @ beta, so remove the known offset from eta.
         z = (eta - offset) + step_size * g_deriv * (y - mu)
 
         # Scale rows directly to avoid materializing a diagonal weight matrix.
         sqrt_w = jnp.sqrt(weight)
         A = lx.MatrixLinearOperator(X * sqrt_w[:, jnp.newaxis])
-        beta = lx.linear_solve(A, z * sqrt_w, solver=solver).value
+        beta_new = lx.linear_solve(A, z * sqrt_w, solver=solver).value
 
-        eta_new = X @ beta + offset
+        eta_new = X @ beta_new + offset
         disp_new, aux_new = family.update_nuisance(X, y, eta_new, disp, step_size, aux=aux)
         objective_new = objective_fn(eta_new, disp_new, aux_new)
         diff = objective_new - objective
-        return objective_new, diff, num_iter + 1, beta, eta_new, disp_new, aux_new
+        # Near the Poisson limit, log alpha can move substantially on a nearly flat likelihood.
+        params_stable = True
+        if aux is not None:
+            # Before the first solve only the starting predictor is meaningful.
+            fit_stable = lax.cond(
+                num_iter == 0,
+                lambda: jnp.allclose(eta_new, eta, rtol=tol),
+                lambda: jnp.allclose(beta_new, beta, rtol=tol),
+            )
+            params_stable = fit_stable & jnp.isclose(aux_new, aux, rtol=tol, atol=0)
+        return objective_new, diff, num_iter + 1, beta_new, eta_new, disp_new, aux_new, params_stable
 
     def cond_fun(val: tuple):
-        _, diff, num_iter, *_ = val
-        return jnp.logical_and(jnp.fabs(diff) > tol, num_iter < max_iter)
+        _, diff, num_iter, *_, params_stable = val
+        return ((jnp.abs(diff) > tol) | jnp.logical_not(params_stable)) & (num_iter < max_iter)
 
     # The initial predictor need not lie in the design space. Only the
     # weighted solve produces coefficients, so the loop needs a placeholder.
     beta_placeholder = jnp.zeros(X.shape[1], dtype=X.dtype)
     objective_init = objective_fn(eta_init, disp_init, aux_init)
-    initial = (objective_init, jnp.inf, 0, beta_placeholder, eta_init, disp_init, aux_init)
+    initial = (objective_init, jnp.inf, 0, beta_placeholder, eta_init, disp_init, aux_init, True)
 
-    objective, objective_delta, num_iters, beta, _, disp, aux = lax.while_loop(cond_fun, body_fun, initial)
-    converged = jnp.fabs(objective_delta) <= tol
+    objective, objective_delta, num_iters, beta, _, disp, aux, params_stable = lax.while_loop(
+        cond_fun, body_fun, initial
+    )
+    converged = params_stable & (jnp.abs(objective_delta) <= tol)
 
     return _IRLSState(beta, num_iters, converged, disp, aux, objective, objective_delta)
 
@@ -124,7 +137,9 @@ class IRLSFitter(AbstractFitter, strict=True):
           step. Defaults to `lx.Cholesky()`. Any `lx.AbstractLinearSolver`
           that handles symmetric positive-semidefinite systems works here.
         - `step_size`: IRLS update step-size multiplier. Defaults to `1.0`.
-        - `tol`: convergence tolerance on the objective change. Defaults to `1e-3`.
+        - `tol`: tolerance on absolute objective change. For joint estimation,
+          also check relative changes in the auxiliary parameter and coefficients
+          (the linear predictor on the first step). Defaults to `1e-3`.
         - `max_iter`: maximum number of IRLS iterations. Defaults to `1000`.
           Zero returns the supplied coefficients or zeros with `converged=False`.
         """
@@ -145,8 +160,8 @@ class IRLSFitter(AbstractFitter, strict=True):
         r"""Run IRLS to convergence and return a `FitResult`.
 
         IRLS iterates on the linear predictor $\eta$ and nuisance state until
-        the objective change falls below `self.tol` or the iteration count
-        reaches `self.max_iter`.
+        the objective and any jointly estimated parameters satisfy the
+        tolerance or the iteration count reaches `self.max_iter`.
 
         **Arguments:**
 

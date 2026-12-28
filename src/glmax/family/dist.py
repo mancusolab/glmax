@@ -967,13 +967,13 @@ class NegativeBinomial(ExponentialDispersionFamily):
         step_size: Scalar = 0.1,
         aux: Scalar | None = None,
     ) -> tuple[Array, Array]:
-        r"""Apply one Newton step on $\log\alpha$ and return `(1.0, new_alpha)`.
+        r"""Update $\log\alpha$ with a safeguarded Newton step.
 
-        Negative Binomial fixes `disp = 1.0` and updates `aux` (the
-        overdispersion $\alpha$) each IRLS iteration via a Newton step in
-        log-space. The returned pair is $(1.0, \alpha_{\text{new}})$ because
-        Negative Binomial keeps `disp` fixed at `1.0` and stores
-        overdispersion in `aux`.
+        Use the downhill direction when curvature is nonpositive. Limit the
+        change to one log unit before damping and halve the step until the
+        negative log-likelihood is finite and does not increase beyond
+        floating-point roundoff. Keep the previous alpha if no trial
+        succeeds after 30 halvings.
 
         **Arguments:**
 
@@ -991,12 +991,27 @@ class NegativeBinomial(ExponentialDispersionFamily):
         alpha = _resolve_aux(disp, aux)
         log_alpha = jnp.log(alpha)
         score, hess = self.log_alpha_score_and_hessian(X, y, eta, log_alpha)
-        log_alpha_n = jnp.clip(
-            log_alpha - step_size * (score / hess),
-            min=jnp.log(1e-9),
-            max=jnp.log(1e9),
-        )
-        return jnp.array(1.0), jnp.exp(log_alpha_n)
+        # Nonpositive curvature can send Newton uphill. In that case subtract
+        # the gradient sign, keeping the division safe in both JAX branches.
+        curvature = jnp.where(hess > 0, hess, 1.0)
+        direction = jnp.where(hess > 0, jnp.clip(score / curvature, -1.0, 1.0), jnp.sign(score))
+        baseline = jnp.sum(self.negloglikelihood(y, eta, aux=alpha))
+
+        # Roundoff at a stationary point must not damp the local derivative.
+        slack = 8 * jnp.finfo(baseline.dtype).eps * jnp.maximum(1.0, jnp.abs(baseline))
+
+        def trial(halvings):
+            change = step_size * direction * 0.5**halvings
+            return jnp.exp(jnp.clip(log_alpha - change, jnp.log(1e-9), jnp.log(1e9)))
+
+        def acceptable(candidate):
+            objective = jnp.sum(self.negloglikelihood(y, eta, aux=candidate))
+            return jnp.isfinite(objective) & (objective <= baseline + slack)
+
+        # Only the discrete step selection is outside the derivative path.
+        halvings = jax.lax.while_loop(lambda k: (k < 30) & ~acceptable(trial(k)), lambda k: k + 1, 0)
+        candidate = trial(halvings)
+        return jnp.array(1.0), jnp.where(acceptable(candidate), candidate, alpha)
 
     def init_nuisance(self) -> tuple[Array, Array]:
         r"""Return the default ``(disp, aux)`` pair for NegativeBinomial.
