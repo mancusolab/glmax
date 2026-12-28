@@ -244,6 +244,11 @@ class ExponentialDispersionFamily(eqx.Module):
         return self.glink.inverse(eta)
 
     def init_eta(self, y: Array) -> Array:
+        """Return the starting linear predictor on the link scale.
+
+        The response already reflects any exposure. Use this predictor
+        directly without adding the offset again.
+        """
         return self.glink((y + y.mean()) / 2)
 
     def update_nuisance(
@@ -591,6 +596,7 @@ class Binomial(ExponentialDispersionFamily):
         return mu * (1 - mu / self.n_trials)
 
     def init_eta(self, y: Array) -> Array:
+        """Estimate the complete linear predictor from smoothed success proportions."""
         return self.glink((y + 0.5) / (self.n_trials + 1.0))
 
     def sample(
@@ -985,6 +991,8 @@ class NegativeBinomial(ExponentialDispersionFamily):
         alpha = _resolve_aux(disp, aux)
         log_alpha = jnp.log(alpha)
         score, hess = self.log_alpha_score_and_hessian(X, y, eta, log_alpha)
+        # Nonpositive curvature can send Newton uphill. In that case subtract
+        # the gradient sign, keeping the division safe in both JAX branches.
         curvature = jnp.where(hess > 0, hess, 1.0)
         direction = jnp.where(hess > 0, jnp.clip(score / curvature, -1.0, 1.0), jnp.sign(score))
         baseline = jnp.sum(self.negloglikelihood(y, eta, aux=alpha))
