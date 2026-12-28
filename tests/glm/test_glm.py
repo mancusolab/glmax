@@ -194,3 +194,35 @@ def test_binomial_n_trials_matches_statsmodels(n_trials):
     sm_result = sm.GLM(endog, np.array(X), family=sm.families.Binomial()).fit()
 
     _assert_array_eq(glmax_result.params.beta, jnp.array(sm_result.params), rtol=1e-3)
+
+
+@pytest.mark.parametrize("fitter", [glmax.IRLSFitter(), glmax.NewtonFitter()])
+@pytest.mark.parametrize(
+    ("counts", "alpha_init"),
+    [
+        ([0, 1, 1, 10], None),
+        ([0, 1, 1, 10], 1e-6),
+        ([0, 0, 0, 12], None),
+        ([1, 1, 2, 4, 5, 30], None),
+    ],
+)
+def test_negative_binomial_intercept_profile_likelihood(fitter, counts, alpha_init):
+    from scipy.optimize import minimize_scalar
+    from scipy.stats import nbinom
+
+    y = np.array(counts)
+    init = None
+    if alpha_init is not None:
+        init = glmax.Params(jnp.array([jnp.log(y.mean())]), jnp.array(1.0), jnp.array(alpha_init))
+    fitted = glmax.fit(NegativeBinomial(), jnp.ones((len(y), 1)), y, fitter=fitter, init=init)
+
+    # With only an intercept, the MLE of the mean is the sample mean for every alpha.
+    def nll(alpha):
+        return -nbinom.logpmf(y, 1 / alpha, 1 / (1 + alpha * y.mean())).sum()
+
+    reference = minimize_scalar(nll, bounds=(1e-5, 100.0), method="bounded")
+    assert reference.success
+    assert fitted.converged
+    np.testing.assert_allclose(fitted.mu, y.mean(), rtol=1e-4)
+    np.testing.assert_allclose(fitted.params.aux, reference.x, rtol=1e-3)
+    np.testing.assert_allclose(fitted.objective, reference.fun, atol=1e-5)

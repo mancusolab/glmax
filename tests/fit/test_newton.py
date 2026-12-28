@@ -266,3 +266,23 @@ def test_newton_inverse_gaussian_intercept():
     assert fitted.converged
     assert_allclose(fitted.mu, y.mean(), rtol=1e-5)
     assert_allclose(fitted.params.disp, y.var(ddof=1) / y.mean() ** 3, rtol=1e-5)
+
+
+def test_newton_backtracks_invalid_binomial_probability():
+    y = jnp.array([0.0, 0.0, 1.0, 1.0])
+    init = glmax.Params(beta=jnp.array([-3.0]), disp=jnp.array(1.0), aux=None)
+    fitted = glmax.fit(Binomial(LogLink()), jnp.ones((4, 1)), y, init=init, fitter=NewtonFitter())
+    assert fitted.converged
+    assert_allclose(fitted.mu, 0.5, atol=1e-6)
+
+
+def test_newton_exhausted_backtracking_keeps_last_valid_fit():
+    y = jnp.array([1.0, 2.0, 3.0, 6.0])
+    init = glmax.Params(beta=jnp.array([1.0]), disp=jnp.array(1.0), aux=None)
+    fitter = NewtonFitter(step_size=1e12)
+    fitted = glmax.fit(Gaussian(), jnp.ones((4, 1)), y, init=init, fitter=fitter)
+    assert not fitted.converged
+    assert fitted.num_iters == 1
+    assert_allclose(fitted.beta, init.beta)
+    assert_allclose(fitted.params.disp, init.disp)
+    assert_allclose(fitted.objective, Gaussian().negloglikelihood(y, jnp.ones_like(y), init.disp).sum())

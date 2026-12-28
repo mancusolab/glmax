@@ -50,7 +50,7 @@ def _irls(
         return jnp.sum(contribs)
 
     def body_fun(val: tuple[Array, ...]):
-        likelihood_o, diff, num_iter, _beta_o, eta_o, disp_o, aux_o = val
+        likelihood_o, diff, num_iter, beta_o, eta_o, disp_o, aux_o, _ = val
 
         # compute means, weights, and gradients
         mu_k, g_deriv_k, weight = family.calc_weight(eta_o, disp_o, aux_o)
@@ -72,19 +72,24 @@ def _irls(
         likelihood_n = objective_fn(y, eta_n, disp_n, aux_n)
         diff = likelihood_n - likelihood_o
 
-        return likelihood_n, diff, num_iter + 1, beta, eta_n, disp_n, aux_n
+        params_stable = aux_o is None or (
+            jnp.isclose(aux_n, aux_o, rtol=tol, atol=0) & jnp.allclose(beta, beta_o, rtol=tol)
+        )
+        return likelihood_n, diff, num_iter + 1, beta, eta_n, disp_n, aux_n, params_stable
 
     def cond_fun(val: tuple):
-        _, diff, num_iter, *_ = val
-        return jnp.logical_and(jnp.fabs(diff) > tol, num_iter < max_iter)
+        _, diff, num_iter, *_, params_stable = val
+        return ((jnp.abs(diff) > tol) | jnp.logical_not(params_stable)) & (num_iter < max_iter)
 
     init_beta = jnp.zeros(X.shape[1], dtype=X.dtype) if beta_init is None else beta_init
     init_eta = (family.init_eta(y) if beta_init is None else X @ beta_init) + offset_eta
     init_likelihood = objective_fn(y, init_eta, disp_init, aux_init)
-    init_tuple = (init_likelihood, jnp.inf, 0, init_beta, init_eta, disp_init, aux_init)
+    init_tuple = (init_likelihood, jnp.inf, 0, init_beta, init_eta, disp_init, aux_init, True)
 
-    objective, objective_delta, num_iters, beta, eta, disp, aux = lax.while_loop(cond_fun, body_fun, init_tuple)
-    converged = jnp.fabs(objective_delta) <= tol
+    objective, objective_delta, num_iters, beta, eta, disp, aux, params_stable = lax.while_loop(
+        cond_fun, body_fun, init_tuple
+    )
+    converged = params_stable & (jnp.abs(objective_delta) <= tol)
 
     return _IRLSState(beta, num_iters, converged, disp, aux, objective, objective_delta)
 
@@ -133,7 +138,8 @@ class IRLSFitter(AbstractFitter, strict=True):
           step. Defaults to `lx.Cholesky()`. Any `lx.AbstractLinearSolver`
           that handles symmetric positive-semidefinite systems works here.
         - `step_size`: IRLS update step-size multiplier. Defaults to `1.0`.
-        - `tol`: convergence tolerance on the objective change. Defaults to `1e-3`.
+        - `tol`: tolerance on absolute objective change and relative change
+          in jointly estimated coefficients and auxiliary parameters. Defaults to `1e-3`.
         - `max_iter`: maximum number of IRLS iterations. Defaults to `1000`.
         """
         self.solver = solver
@@ -153,8 +159,8 @@ class IRLSFitter(AbstractFitter, strict=True):
         r"""Run IRLS to convergence and return a `FitResult`.
 
         IRLS iterates on the linear predictor $\eta$ and nuisance state until
-        the objective change falls below `self.tol` or the iteration count
-        reaches `self.max_iter`.
+        the objective and any jointly estimated parameters satisfy the
+        tolerance or the iteration count reaches `self.max_iter`.
 
         **Arguments:**
 
