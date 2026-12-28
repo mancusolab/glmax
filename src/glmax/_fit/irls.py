@@ -31,7 +31,7 @@ def _irls(
     y: Array,
     family: ExponentialDispersionFamily,
     solver: lx.AbstractLinearSolver,
-    eta: Array,
+    beta_init: Array | None,
     offset_eta: Array,
     disp_init: Array,
     aux_init: Array | None,
@@ -40,9 +40,7 @@ def _irls(
     step_size: float = 1.0,
 ) -> _IRLSState:
     """IRLS to solve GLM."""
-    _, p = X.shape
 
-    # Xop = lx.MatrixLinearOperator(X)
     step_size = cast(Array, jnp.asarray(step_size))
     if not isinstance(solver, lx.QR | lx.SVD):
         solver = lx.Normal(solver)
@@ -58,12 +56,7 @@ def _irls(
         mu_k, g_deriv_k, weight = family.calc_weight(eta_o, disp_o, aux_o)
         r = eta_o + g_deriv_k * (y - mu_k) * step_size - offset_eta
 
-        # prepare for lineax and solve
-        # TODO: lineax has a bug atm that converts Woh into n x n matrix which dramatically slows things down
-        # workaround is the below fix. will stay in place until addressed in lineax.
-        # Woh = lx.DiagonalLinearOperator(jnp.sqrt(weight))
-        # A = Woh @ Xop
-        # b = Woh.mv(r)
+        # Scale rows directly to avoid materializing a diagonal weight matrix.
         sqrt_w = jnp.sqrt(weight)
         A = lx.MatrixLinearOperator(X * sqrt_w[:, jnp.newaxis])
         b = r * sqrt_w
@@ -82,17 +75,16 @@ def _irls(
         return likelihood_n, diff, num_iter + 1, beta, eta_n, disp_n, aux_n
 
     def cond_fun(val: tuple):
-        likelihood_o, diff, num_iter, beta, eta, disp, aux = val
-        del likelihood_o, beta, eta, disp, aux
-        return jnp.logical_and(jnp.fabs(diff) > tol, num_iter <= max_iter)
+        _, diff, num_iter, *_ = val
+        return jnp.logical_and(jnp.fabs(diff) > tol, num_iter < max_iter)
 
-    init_beta = jnp.zeros((p,))
-    init_eta = eta + offset_eta
+    init_beta = jnp.zeros(X.shape[1], dtype=X.dtype) if beta_init is None else beta_init
+    init_eta = (family.init_eta(y) if beta_init is None else X @ beta_init) + offset_eta
     init_likelihood = objective_fn(y, init_eta, disp_init, aux_init)
     init_tuple = (init_likelihood, jnp.inf, 0, init_beta, init_eta, disp_init, aux_init)
 
     objective, objective_delta, num_iters, beta, eta, disp, aux = lax.while_loop(cond_fun, body_fun, init_tuple)
-    converged = jnp.logical_and(jnp.fabs(objective_delta) < tol, num_iters <= max_iter)
+    converged = jnp.fabs(objective_delta) <= tol
 
     return _IRLSState(beta, num_iters, converged, disp, aux, objective, objective_delta)
 
@@ -114,11 +106,9 @@ class IRLSFitter(AbstractFitter, strict=True):
     `step_size`. The linear system is solved with a `lineax` solver and the
     linear predictor is updated as $\eta \leftarrow X\hat\beta + \text{offset}$.
 
-    IRLS is mathematically equivalent to Fisher scoring Newton but expressed as
-    a sequence of weighted least-squares problems. It converges in one
-    iteration for Gaussian/identity, where the working weights are constant and
-    the objective is exactly quadratic. For all other families the weights
-    depend on the current mean estimate, so multiple iterations are required.
+    IRLS expresses Fisher scoring as a sequence of weighted least-squares
+    problems. For Gaussian/identity, one full step gives the least-squares
+    coefficients. Testing objective convergence can take another iteration.
     The fixed `step_size` controls the update magnitude; use
     [`glmax.NewtonFitter`][] if you want automatic backtracking line search.
     """
@@ -174,29 +164,24 @@ class IRLSFitter(AbstractFitter, strict=True):
         - `offset`: offset vector, shape `(n,)`.
         - `init`: optional [`glmax.Params`][] for warm-starting; `None` uses
           the family default.
-        - `step_size`: IRLS update step-size multiplier (default `1.0`).
 
         **Returns:**
 
         [`glmax.FitResult`][] with converged parameters, fit artifacts, and
         convergence metadata.
         """
-        default_disp, default_aux = family.init_nuisance()
+        disp_init, aux_init = family.init_nuisance()
         if init is not None:
             disp_init = init.disp
-            aux_init = init.aux if init.aux is not None else default_aux
-            init_eta = X @ init.beta + offset
-        else:
-            disp_init = default_disp
-            aux_init = default_aux
-            init_eta = family.init_eta(y)
+            if init.aux is not None:
+                aux_init = init.aux
 
         irls_state = _irls(
             X,
             y,
             family,
             self.solver,
-            init_eta,
+            None if init is None else init.beta,
             offset,
             disp_init,
             aux_init,

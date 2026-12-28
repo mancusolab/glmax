@@ -772,3 +772,33 @@ def test_fit_is_filter_vmappable_over_x_and_y() -> None:
 
     assert fitted.params.beta.shape == (batch, 2)
     assert bool(jnp.all(fitted.converged))
+
+
+@pytest.mark.parametrize("fitter", [IRLSFitter(), glmax.NewtonFitter()])
+def test_offset_warm_start_at_optimum(fitter):
+    y = jnp.array([1.0, 2.0, 3.0, 6.0])
+    init = Params(beta=jnp.array([jnp.log(3.0) - 20.0]), disp=jnp.array(1.0), aux=None)
+    fitted = glmax.fit(Poisson(), jnp.ones((4, 1)), y, offset=20.0, init=init, fitter=fitter)
+    assert fitted.converged
+    assert fitted.num_iters == 1
+    assert_allclose(fitted.beta, init.beta, atol=1e-12)
+
+
+@pytest.mark.parametrize("fitter", [IRLSFitter(max_iter=1), glmax.NewtonFitter(max_iter=1)])
+def test_iteration_limit_and_final_objective(fitter):
+    y = jnp.array([1.0, 2.0, 3.0, 6.0])
+    family = Gaussian()
+    init = Params(beta=jnp.array([4.0]), disp=jnp.array(1.0), aux=None)
+    fitted = glmax.fit(family, jnp.ones((4, 1)), y, init=init, fitter=fitter)
+    assert fitted.num_iters == 1
+    assert not fitted.converged
+    assert_allclose(fitted.beta, [3.0])
+    assert_allclose(fitted.objective, family.negloglikelihood(y, fitted.eta, fitted.params.disp).sum())
+
+
+@pytest.mark.parametrize("fitter", [IRLSFitter(), glmax.NewtonFitter()])
+def test_float32_fit(fitter):
+    y = jnp.array([1.0, 2.0, 3.0, 6.0], dtype=jnp.float32)
+    fitted = glmax.fit(Poisson(), jnp.ones((4, 1), dtype=y.dtype), y, fitter=fitter)
+    assert fitted.converged
+    assert_allclose(fitted.mu, 3.0, rtol=1e-5)

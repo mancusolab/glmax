@@ -31,7 +31,7 @@ def _newton(
     y: Array,
     family: ExponentialDispersionFamily,
     solver: lx.AbstractLinearSolver,
-    eta: Array,
+    beta_init: Array | None,
     offset_eta: Array,
     disp_init: Array,
     aux_init: Array | None,
@@ -43,8 +43,6 @@ def _newton(
     armijo_max_steps: int = 30,
 ) -> _NewtonState:
     """Fisher scoring Newton to solve a GLM."""
-    _, p = X.shape
-    # Xop = lx.MatrixLinearOperator(X)
     if not isinstance(solver, lx.QR | lx.SVD):
         solver = lx.Normal(solver)
     step_size = cast(Array, jnp.asarray(step_size))
@@ -64,11 +62,6 @@ def _newton(
         #   = (W^{1/2} X)^T (W^{1/2} r) where r = g'(mu) * (mu - y).
         r = g_deriv_k * (mu_k - y)
 
-        # TODO: lineax has a bug atm that converts Woh into n x n matrix which dramatically slows things down
-        # workaround is the below fix. will stay in place until addressed in lineax.
-        # Wh = lx.DiagonalLinearOperator(jnp.sqrt(weight_k))
-        # A = Wh @ Xop
-        # b = Wh.mv(r)
         sqrt_w = jnp.sqrt(weight_k)
         A = lx.MatrixLinearOperator(X * sqrt_w[:, jnp.newaxis])
         b = r * sqrt_w
@@ -98,28 +91,31 @@ def _newton(
 
         s0 = step_size
         obj0 = objective_fn(y, X @ (beta_o - s0 * delta_beta) + offset_eta, disp_o, aux_o)
-        s, likelihood_n, _ = lax.while_loop(armijo_cond, armijo_body, (s0, obj0, 0))
+        s, _, _ = lax.while_loop(armijo_cond, armijo_body, (s0, obj0, 0))
 
         beta_n = beta_o - s * delta_beta
         eta_n = X @ beta_n + offset_eta
 
         disp_n, aux_n = family.update_nuisance(X, y, eta_n, disp_o, s, aux=aux_o)
+        likelihood_n = objective_fn(y, eta_n, disp_n, aux_n)
         diff_n = likelihood_n - likelihood_o
 
         return likelihood_n, diff_n, num_iter + 1, beta_n, eta_n, disp_n, aux_n
 
     def cond_fun(val: tuple) -> Array:
         _, diff, num_iter, *_ = val
-        return jnp.logical_and(jnp.fabs(diff) > tol, num_iter <= max_iter)
+        return jnp.logical_and(jnp.fabs(diff) > tol, num_iter < max_iter)
 
-    init_beta = jnp.zeros((p,))
-    init_eta_ = eta + offset_eta
-    disp_init_ = jnp.asarray(disp_init)
-    init_likelihood = objective_fn(y, init_eta_, disp_init_, aux_init)
-    init_tuple = (init_likelihood, jnp.inf, 0, init_beta, init_eta_, disp_init_, aux_init)
+    if beta_init is None:
+        # Project the family starting predictor into the design space.
+        target = family.init_eta(y) - offset_eta
+        beta_init = lx.linear_solve(lx.MatrixLinearOperator(X), target, solver=solver).value
+    init_eta = X @ beta_init + offset_eta
+    init_likelihood = objective_fn(y, init_eta, disp_init, aux_init)
+    init_tuple = (init_likelihood, jnp.inf, 0, beta_init, init_eta, disp_init, aux_init)
 
     objective, objective_delta, num_iters, beta, _, disp, aux = lax.while_loop(cond_fun, body_fun, init_tuple)
-    converged = jnp.logical_and(jnp.fabs(objective_delta) < tol, num_iters <= max_iter)
+    converged = jnp.fabs(objective_delta) <= tol
 
     return _NewtonState(beta, num_iters, converged, disp, aux, objective, objective_delta)
 
@@ -214,22 +210,18 @@ class NewtonFitter(AbstractFitter, strict=True):
         [`glmax.FitResult`][] with converged parameters, fit artifacts, and
         convergence metadata.
         """
-        default_disp, default_aux = family.init_nuisance()
+        disp_init, aux_init = family.init_nuisance()
         if init is not None:
-            disp_init = jnp.asarray(init.disp)
-            aux_init = jnp.asarray(init.aux) if init.aux is not None else default_aux
-            init_eta = X @ jnp.asarray(init.beta) + offset
-        else:
-            disp_init = default_disp
-            aux_init = default_aux
-            init_eta = family.init_eta(y)
+            disp_init = init.disp
+            if init.aux is not None:
+                aux_init = init.aux
 
         newton_state = _newton(
             X,
             y,
             family,
             self.solver,
-            init_eta,
+            None if init is None else init.beta,
             offset,
             disp_init,
             aux_init,
