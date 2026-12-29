@@ -42,20 +42,18 @@ class ExponentialDispersionFamily(eqx.Module):
     r"""Abstract base for one-parameter exponential dispersion family distributions.
 
     A GLM models the conditional mean $\mu = \mathrm{E}(Y \mid X)$ via a link
-    function $g$ such that $g(\mu) = \eta = X \beta$.
+    function $g$ such that $g(\mu) = \eta = X \beta + \mathrm{offset}$.
 
     Subclasses implement the family-specific density, variance function, and split
     `(disp, aux)` handling, where `disp` stores the dispersion parameter $\phi$ and
     `aux` stores optional family-specific state $a$.
     """
 
-    # instances of concrete classes should hold a link function
     glink: AbstractVar[AbstractLink]
-
-    # helper class variable to discern if support is discrete or continuous
     is_discrete: AbstractClassVar[bool]
 
-    # internal class variables to help with QC and invariant checking
+    # A fixed dispersion always uses the family's default, even on a warm start.
+    _fixed_dispersion: ClassVar[bool] = False
     _links: AbstractClassVar[list[type[AbstractLink]]]
     _bounds: AbstractClassVar[tuple[float, float]]
 
@@ -260,15 +258,11 @@ class ExponentialDispersionFamily(eqx.Module):
         step_size: Scalar = 1.0,
         aux: Scalar | None = None,
     ) -> tuple[Array, Array | None]:
-        r"""Apply one nuisance-parameter update step inside the IRLS loop.
+        r"""Update nuisance parameters during one fitting iteration.
 
-        Returns the updated `(disp, aux)` pair.  The base implementation is a
-        no-op identity: it returns `(disp, aux)` unchanged.  Families that
-        estimate a nuisance parameter override this method and update whichever
-        slot they own: `disp` for families with free dispersion $\phi$, and
-        `aux` for structural-parameter families with auxiliary state $a$. The
-        base implementation simply returns the incoming nuisance state
-        unchanged.
+        The default implementation keeps both parameters unchanged. Families
+        that estimate dispersion $\phi$ or an auxiliary parameter override this
+        method to update the corresponding value.
 
         **Arguments:**
 
@@ -276,7 +270,7 @@ class ExponentialDispersionFamily(eqx.Module):
         - `y`: observed responses, shape `(n,)`.
         - `eta`: linear predictor at current iteration, shape `(n,)`.
         - `disp`: current EDM dispersion scalar.
-        - `step_size`: IRLS step-size multiplier.
+        - `step_size`: step-size multiplier for the nuisance update.
         - `aux`: optional family-specific auxiliary scalar.
 
         **Returns:**
@@ -287,15 +281,36 @@ class ExponentialDispersionFamily(eqx.Module):
         return disp, aux
 
     def init_nuisance(self) -> tuple[Array, Array | None]:
-        r"""Return the default ``(disp, aux)`` pair used to seed the IRLS loop.
-
-        This returns the initial nuisance state $(\phi_0, a_0)$.
+        r"""Return the default nuisance parameters for a fit.
 
         **Returns:**
 
-        ``(jnp.array(1.0), None)`` for families without auxiliary state.
+        The initial `(disp, aux)` pair. By default, dispersion starts at
+        1.0 and the family has no auxiliary parameter.
         """
         return jnp.array(1.0), None
+
+    def init_nuisance_from(self, disp: Array, aux: Array | None = None) -> tuple[Array, Array | None]:
+        r"""Apply the family's nuisance parameter rules to a warm start.
+
+        **Arguments:**
+
+        - `disp`: starting dispersion. Fixed-dispersion families keep
+          their default value.
+        - `aux`: optional starting value for a family-specific parameter.
+          Families without auxiliary state ignore this value.
+
+        **Returns:**
+
+        The starting `(disp, aux)` pair. Missing auxiliary values use the
+        default from `init_nuisance()`.
+        """
+        default_disp, default_aux = self.init_nuisance()
+        if self._fixed_dispersion:
+            disp = default_disp
+        if aux is None or default_aux is None:
+            aux = default_aux
+        return disp, aux
 
 
 class Gaussian(ExponentialDispersionFamily):
@@ -513,6 +528,7 @@ class Binomial(ExponentialDispersionFamily):
 
     glink: AbstractLink = LogitLink()
     is_discrete: ClassVar[bool] = True
+    _fixed_dispersion: ClassVar[bool] = True
     _links: ClassVar[list[type[AbstractLink]]] = [
         LogitLink,
         ProbitLink,
@@ -691,6 +707,7 @@ class Poisson(ExponentialDispersionFamily):
 
     glink: AbstractLink = LogLink()
     is_discrete: ClassVar[bool] = True
+    _fixed_dispersion: ClassVar[bool] = True
     _links: ClassVar[list[type[AbstractLink]]] = [IdentityLink, LogLink, SqrtLink]
     _bounds: ClassVar[tuple[float, float]] = (jnp.finfo(float).tiny, jnp.inf)
 
@@ -820,6 +837,7 @@ class NegativeBinomial(ExponentialDispersionFamily):
 
     glink: AbstractLink = LogLink()
     is_discrete: ClassVar[bool] = True
+    _fixed_dispersion: ClassVar[bool] = True
     _links: ClassVar[list[type[AbstractLink]]] = [IdentityLink, LogLink, PowerLink]
     _bounds: ClassVar[tuple[float, float]] = (jnp.finfo(float).tiny, jnp.inf)
 
@@ -1014,15 +1032,12 @@ class NegativeBinomial(ExponentialDispersionFamily):
         return jnp.array(1.0), jnp.where(acceptable(candidate), candidate, alpha)
 
     def init_nuisance(self) -> tuple[Array, Array]:
-        r"""Return the default ``(disp, aux)`` pair for NegativeBinomial.
-
-        The default nuisance state is $(1.0, 0.1)$, where `aux = 0.1`
-        initializes the overdispersion parameter $\alpha$.
+        r"""Return the default Negative Binomial nuisance parameters.
 
         **Returns:**
 
-        ``(jnp.array(1.0), jnp.array(0.1))`` — ``disp`` is always 1.0 for NB;
-        ``aux`` is the initial overdispersion seed ``alpha = 0.1``.
+        The pair `(1.0, 0.1)`. GLM dispersion is fixed at 1.0 and
+        overdispersion $\alpha$ starts at 0.1.
         """
         return jnp.array(1.0), jnp.array(0.1)
 

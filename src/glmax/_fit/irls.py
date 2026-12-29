@@ -10,7 +10,7 @@ import lineax as lx
 from jax import Array, lax
 
 from ..family import ExponentialDispersionFamily
-from .types import AbstractFitter, FitResult, Params
+from .types import _PreparedStart, AbstractFitter, FitResult, Params
 
 
 __all__ = ["IRLSFitter"]
@@ -21,7 +21,7 @@ class _IRLSState(NamedTuple):
     num_iters: int
     converged: Array
     disp: Array
-    aux: Array
+    aux: Array | None
     objective: Array
     objective_delta: Array
 
@@ -174,16 +174,17 @@ class IRLSFitter(AbstractFitter, strict=True):
 
         **Returns:**
 
-        [`glmax.FitResult`][] with converged parameters, fit artifacts, and
+        [`glmax.FitResult`][] with final parameters, fit artifacts, and
         convergence metadata.
         """
-        disp_init, aux_init = family.init_nuisance()
-        if init is not None:
-            disp_init = init.disp
-            if init.aux is not None:
-                aux_init = init.aux
+        if init is None:
+            eta_init = family.init_eta(y)
+            disp_init, aux_init = family.init_nuisance()
+        else:
+            start = _PreparedStart.from_params(family, init)
+            eta_init = X @ start.beta + offset
+            disp_init, aux_init = start.disp, start.aux
 
-        eta_init = family.init_eta(y) if init is None else X @ init.beta + offset
         irls_state = _irls(
             X,
             y,

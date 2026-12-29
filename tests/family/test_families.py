@@ -706,6 +706,29 @@ def test_init_nuisance_returns_correct_defaults() -> None:
     assert float(nb_aux) > 0.0
 
 
+@pytest.mark.parametrize(
+    ("family", "expected_disp", "expected_aux"),
+    [
+        (Gaussian(), 7.0, None),
+        (Gamma(), 7.0, None),
+        (InverseGaussian(), 7.0, None),
+        (Poisson(), 1.0, None),
+        (Binomial(n_trials=5), 1.0, None),
+        (NegativeBinomial(), 1.0, 0.4),
+    ],
+)
+def test_family_resolves_nuisance_warm_start(family, expected_disp, expected_aux):
+    disp, aux = family.init_nuisance_from(disp=jnp.array(7.0), aux=jnp.array(0.4))
+    assert disp == expected_disp
+    assert aux == expected_aux
+
+
+def test_negative_binomial_missing_alpha_uses_family_default():
+    disp, aux = NegativeBinomial().init_nuisance_from(disp=jnp.array(7.0))
+    assert disp == 1.0
+    assert aux == 0.1
+
+
 class TestFamilyDocstrings:
     def test_docstrings_describe_disp_aux_split(self):
         assert "dispersion in `disp` and ignores `aux`" in Gaussian.__doc__

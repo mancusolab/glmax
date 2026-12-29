@@ -56,3 +56,26 @@ def test_fixed_dispersion_families_emit_deterministic_disp(family) -> None:
         assert fit_result.params.disp > 0
     else:
         assert jnp.allclose(fit_result.params.disp, jnp.array(1.0))
+
+
+@pytest.mark.parametrize("fitter", [glmax.IRLSFitter(), glmax.NewtonFitter()])
+@pytest.mark.parametrize("family", [Poisson(), Binomial()])
+def test_warm_start_does_not_change_fixed_dispersion(family, fitter):
+    X = jnp.ones((4, 1))
+    y = jnp.array([0.0, 1.0, 0.0, 1.0])
+    init = Params(beta=jnp.zeros(1), disp=jnp.array(7.0), aux=None)
+    result = glmax.fit(family, X, y, init=init, fitter=fitter)
+    assert result.converged
+    assert result.params.disp == 1.0
+    assert result.params.aux is None
+
+
+def test_rejected_newton_step_keeps_fixed_dispersion_and_initial_alpha():
+    X = jnp.ones((4, 1))
+    y = jnp.array([0.0, 1.0, 1.0, 10.0])
+    init = Params(beta=jnp.zeros(1), disp=jnp.array(7.0), aux=jnp.array(0.4))
+    fitter = glmax.NewtonFitter(step_size=1e12)
+    result = glmax.fit(NegativeBinomial(), X, y, init=init, fitter=fitter)
+    assert not result.converged
+    assert result.params.disp == 1.0
+    assert result.params.aux == init.aux

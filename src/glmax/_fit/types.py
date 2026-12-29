@@ -34,6 +34,19 @@ class Params(NamedTuple):
     aux: Array | None
 
 
+class _PreparedStart(Params):
+    """Mark a warm start so delegated fitters do not initialize it twice."""
+
+    __slots__ = ()
+
+    @classmethod
+    def from_params(cls, family: ExponentialDispersionFamily, init: Params) -> "_PreparedStart":
+        if isinstance(init, cls):
+            return init
+        disp, aux = family.init_nuisance_from(init.disp, init.aux)
+        return cls(init.beta, disp, aux)
+
+
 class FitResult(eqx.Module, strict=True):
     r"""Canonical fitter output contract.
 
@@ -90,7 +103,8 @@ class FitResult(eqx.Module, strict=True):
         - `objective_delta`: change in objective on the last iteration.
         - `score_residual`: score-style residual, shape `(n,)`.
         """
-        self.params = params
+        # A custom fitter may return its initial parameters unchanged.
+        self.params = Params(*params) if isinstance(params, _PreparedStart) else params
         self.X = X
         self.y = y
         self.eta = eta
@@ -265,8 +279,9 @@ class FittedGLM(eqx.Module, strict=True):
 class AbstractFitter(eqx.Module, strict=True):
     r"""Abstract base for fit strategies used by `fit(family, X, y, fitter=...)`.
 
-    Subclasses must declare a concrete `solver: lx.AbstractLinearSolver` field
-    and implement `fit`. The default concrete strategy is `IRLSFitter`.
+    Subclasses declare `solver`, `step_size`, `tol`, and `max_iter` and implement
+    `fit`. When a warm start is supplied, `glmax.fit` applies the family's
+    nuisance parameter rules before passing `init` to the fitter.
     """
 
     solver: eqx.AbstractVar[lx.AbstractLinearSolver]

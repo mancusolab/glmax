@@ -10,7 +10,7 @@ import lineax as lx
 from jax import Array, lax
 
 from ..family import ExponentialDispersionFamily
-from .types import AbstractFitter, FitResult, Params
+from .types import _PreparedStart, AbstractFitter, FitResult, Params
 
 
 __all__ = ["NewtonFitter"]
@@ -21,7 +21,7 @@ class _NewtonState(NamedTuple):
     num_iters: int
     converged: Array
     disp: Array
-    aux: Array
+    aux: Array | None
     objective: Array
     objective_delta: Array
 
@@ -216,22 +216,19 @@ class NewtonFitter(AbstractFitter, strict=True):
 
         **Returns:**
 
-        [`glmax.FitResult`][] with converged parameters, fit artifacts, and
+        [`glmax.FitResult`][] with final parameters, fit artifacts, and
         convergence metadata.
         """
-        disp_init, aux_init = family.init_nuisance()
-        if init is not None:
-            disp_init = init.disp
-            if init.aux is not None:
-                aux_init = init.aux
-
         solver = self.solver if isinstance(self.solver, lx.QR | lx.SVD) else lx.Normal(self.solver)
         if init is None:
             # Project the full starting predictor onto the model X @ beta + offset.
             target = family.init_eta(y) - offset
             beta_init = lx.linear_solve(lx.MatrixLinearOperator(X), target, solver=solver).value
+            disp_init, aux_init = family.init_nuisance()
         else:
-            beta_init = init.beta
+            start = _PreparedStart.from_params(family, init)
+            beta_init = start.beta
+            disp_init, aux_init = start.disp, start.aux
 
         newton_state = _newton(
             X,
