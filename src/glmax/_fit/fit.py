@@ -13,7 +13,7 @@ from jaxtyping import ArrayLike
 from .._misc import default_floating_dtype, inexact_asarray
 from ..family import ExponentialDispersionFamily
 from .irls import IRLSFitter
-from .types import AbstractFitter, FittedGLM, Params
+from .types import _PreparedStart, AbstractFitter, FittedGLM, Params
 
 
 __all__ = ["fit", "predict"]
@@ -222,8 +222,6 @@ def fit(
     if offset.ndim > 0 and offset.shape != y.shape:
         raise ValueError("offset must be scalar or rank-1 with shape (n,).")
 
-    # these are helpful enough, but lets not go overboard checking for bad input...
-    # we need to re-cast due to error_if having type sig Any
     X = cast(Array, eqx.error_if(X, ~jnp.all(jnp.isfinite(X)), "X must contain only finite values."))
     y = cast(Array, eqx.error_if(y, ~jnp.all(jnp.isfinite(y)), "y must contain only finite values."))
     offset = cast(
@@ -232,14 +230,12 @@ def fit(
     )
 
     if init is not None:
-        disp, aux = init.disp, init.aux
-        if not fitter._initializes_nuisance:
-            disp, aux = family._warm_start_nuisance(disp, aux)
-        init = Params(
+        init = init._replace(
             beta=jnp.asarray(init.beta, dtype=dtype),
-            disp=jnp.asarray(disp, dtype=dtype),
-            aux=None if init.aux is None or aux is None else jnp.asarray(aux, dtype=dtype),
+            disp=jnp.asarray(init.disp, dtype=dtype),
+            aux=None if init.aux is None else jnp.asarray(init.aux, dtype=dtype),
         )
+        init = _PreparedStart.from_params(family, init)
 
     return _fit_core(X, y, offset, family=family, init=init, fitter=fitter)
 

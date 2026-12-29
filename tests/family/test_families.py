@@ -718,13 +718,13 @@ def test_init_nuisance_returns_correct_defaults() -> None:
     ],
 )
 def test_family_resolves_nuisance_warm_start(family, expected_disp, expected_aux):
-    disp, aux = family.init_nuisance(disp=jnp.array(7.0), aux=jnp.array(0.4))
+    disp, aux = family.init_nuisance_from(disp=jnp.array(7.0), aux=jnp.array(0.4))
     assert disp == expected_disp
     assert aux == expected_aux
 
 
 def test_negative_binomial_missing_alpha_uses_family_default():
-    disp, aux = NegativeBinomial().init_nuisance(disp=jnp.array(7.0))
+    disp, aux = NegativeBinomial().init_nuisance_from(disp=jnp.array(7.0))
     assert disp == 1.0
     assert aux == 0.1
 

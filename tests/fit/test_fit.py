@@ -540,10 +540,17 @@ def test_fit_boundary_rejects_raw_data_and_non_params_init() -> None:
 
 
 @pytest.mark.parametrize(
-    ("family", "expected_disp"),
-    [(Gaussian(), 7.0), (Gamma(), 7.0), (Poisson(), 1.0), (Binomial(), 1.0)],
+    ("family", "aux", "expected_disp", "expected_aux"),
+    [
+        (Gaussian(), 0.2, 7.0, None),
+        (Gamma(), 0.2, 7.0, None),
+        (Poisson(), 0.2, 1.0, None),
+        (Binomial(), 0.2, 1.0, None),
+        (NegativeBinomial(), None, 1.0, 0.1),
+        (NegativeBinomial(), 0.2, 1.0, 0.2),
+    ],
 )
-def test_fit_prepares_nuisance_warm_start_before_custom_fitter(family, expected_disp) -> None:
+def test_fit_prepares_nuisance_warm_start_before_custom_fitter(family, aux, expected_disp, expected_aux) -> None:
     seen = {"called": False}
 
     class RecordingFitter(AbstractFitter, strict=True):
@@ -580,13 +587,14 @@ def test_fit_prepares_nuisance_warm_start_before_custom_fitter(family, expected_
 
     X = jnp.ones((3, 1))
     y = jnp.ones(3)
-    init = Params(beta=jnp.zeros(1), disp=jnp.array(7.0), aux=jnp.array(0.2))
+    init = Params(beta=jnp.zeros(1), disp=jnp.array(7.0), aux=None if aux is None else jnp.array(aux))
 
     result = glmax.fit(family, X, y, init=init, fitter=RecordingFitter())
 
     assert isinstance(result, FittedGLM)
     assert seen["called"]
-    assert result.params.aux is None
+    assert type(result.params) is Params
+    assert result.params.aux == expected_aux
     assert result.params.disp == expected_disp
 
 
@@ -661,24 +669,47 @@ def test_public_fit_matches_single_canonicalization_reference_for_non_idempotent
     assert jnp.allclose(inferred.params.aux, first.params.aux)
 
 
-@pytest.mark.parametrize("fitter", [IRLSFitter(), glmax.NewtonFitter()])
-@pytest.mark.parametrize("direct", [False, True])
-def test_family_initializes_warm_start_once(fitter, direct) -> None:
+@pytest.mark.parametrize("fitter", [IRLSFitter(max_iter=0), glmax.NewtonFitter(max_iter=0)])
+@pytest.mark.parametrize("path", ["direct", "public", "delegated"])
+def test_family_initializes_warm_start_once(fitter, path) -> None:
     class WarmStartFamily(_AuxSensitiveIRLSFamily):
-        def init_nuisance(self, *, disp=None, aux=None):
+        def init_nuisance_from(self, disp, aux=None):
             # A second initialization would increment the seed twice.
             return jnp.array(1.0), jnp.array(0.0) if aux is None else aux + 1.0
+
+    class DelegatingFitter(AbstractFitter, strict=True):
+        wrapped: AbstractFitter
+        solver: lx.AbstractLinearSolver = lx.Cholesky()
+        step_size: float = 1.0
+        tol: float = 1e-3
+        max_iter: int = 0
+
+        def fit(self, family, X, y, offset, *, init=None):
+            return self.wrapped.fit(family, X, y, offset, init=init)
 
     family = WarmStartFamily()
     X = jnp.ones((3, 1))
     y = jnp.array([1.0, 2.0, 3.0])
     init = Params(jnp.array([1.0]), jnp.array(7.0), jnp.array(2.0))
-    if direct:
+    if path == "direct":
         result = fitter.fit(family, X, y, jnp.zeros_like(y), init=init)
     else:
+        if path == "delegated":
+            fitter = DelegatingFitter(fitter)
         result = glmax.fit(family, X, y, init=init, fitter=fitter)
     assert result.params.disp == 1.0
     assert result.params.aux == 3.0
+
+
+def test_warm_start_accepts_legacy_nuisance_defaults_with_optional_argument() -> None:
+    class LegacyFamily(_AuxSensitiveIRLSFamily):
+        def init_nuisance(self, default=0.5):
+            return jnp.array(1.0), jnp.array(default)
+
+    init = Params(jnp.zeros(1), jnp.array(7.0), None)
+    result = glmax.fit(LegacyFamily(), jnp.ones((3, 1)), jnp.ones(3), init=init, fitter=IRLSFitter(max_iter=0))
+    assert result.params.disp == 7.0
+    assert result.params.aux == 0.5
 
 
 def test_default_fitter_initializes_aux_for_aux_aware_families() -> None:

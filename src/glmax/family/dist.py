@@ -1,7 +1,6 @@
 # pattern: Functional Core
 
 from abc import abstractmethod
-from inspect import signature
 from typing import ClassVar, TYPE_CHECKING
 
 import equinox as eqx
@@ -43,20 +42,18 @@ class ExponentialDispersionFamily(eqx.Module):
     r"""Abstract base for one-parameter exponential dispersion family distributions.
 
     A GLM models the conditional mean $\mu = \mathrm{E}(Y \mid X)$ via a link
-    function $g$ such that $g(\mu) = \eta = X \beta$.
+    function $g$ such that $g(\mu) = \eta = X \beta + \mathrm{offset}$.
 
     Subclasses implement the family-specific density, variance function, and split
     `(disp, aux)` handling, where `disp` stores the dispersion parameter $\phi$ and
     `aux` stores optional family-specific state $a$.
     """
 
-    # instances of concrete classes should hold a link function
     glink: AbstractVar[AbstractLink]
-
-    # helper class variable to discern if support is discrete or continuous
     is_discrete: AbstractClassVar[bool]
 
-    # internal class variables to help with QC and invariant checking
+    # A fixed dispersion always uses the family's default, even on a warm start.
+    _fixed_dispersion: ClassVar[bool] = False
     _links: AbstractClassVar[list[type[AbstractLink]]]
     _bounds: AbstractClassVar[tuple[float, float]]
 
@@ -283,30 +280,37 @@ class ExponentialDispersionFamily(eqx.Module):
         del X, y, eta, step_size
         return disp, aux
 
-    def init_nuisance(self, *, disp: Array | None = None, aux: Array | None = None) -> tuple[Array, Array | None]:
-        r"""Initialize the family nuisance parameters for either fitter.
+    def init_nuisance(self) -> tuple[Array, Array | None]:
+        r"""Return the default nuisance parameters for a fit.
+
+        **Returns:**
+
+        The initial `(disp, aux)` pair. By default, dispersion starts at
+        1.0 and the family has no auxiliary parameter.
+        """
+        return jnp.array(1.0), None
+
+    def init_nuisance_from(self, disp: Array, aux: Array | None = None) -> tuple[Array, Array | None]:
+        r"""Apply the family's nuisance parameter rules to a warm start.
 
         **Arguments:**
 
-        - `disp`: optional starting dispersion. Families with fixed dispersion
-          ignore this value.
+        - `disp`: starting dispersion. Fixed-dispersion families keep
+          their default value.
         - `aux`: optional starting value for a family-specific parameter.
           Families without auxiliary state ignore this value.
 
         **Returns:**
 
-        The starting `(disp, aux)` pair. By default, dispersion starts at
-        the supplied value or 1.0, and the auxiliary parameter is absent.
+        The starting `(disp, aux)` pair. Missing auxiliary values use the
+        default from `init_nuisance()`.
         """
-        del aux
-        return jnp.array(1.0) if disp is None else disp, None
-
-    def _warm_start_nuisance(self, disp: Array, aux: Array | None) -> tuple[Array, Array | None]:
-        # Older custom families only expose defaults through init_nuisance(self).
-        if len(signature(type(self).init_nuisance).parameters) == 1:
-            _, default_aux = self.init_nuisance()
-            return disp, default_aux if default_aux is None or aux is None else aux
-        return self.init_nuisance(disp=disp, aux=aux)
+        default_disp, default_aux = self.init_nuisance()
+        if self._fixed_dispersion:
+            disp = default_disp
+        if aux is None or default_aux is None:
+            aux = default_aux
+        return disp, aux
 
 
 class Gaussian(ExponentialDispersionFamily):
@@ -524,6 +528,7 @@ class Binomial(ExponentialDispersionFamily):
 
     glink: AbstractLink = LogitLink()
     is_discrete: ClassVar[bool] = True
+    _fixed_dispersion: ClassVar[bool] = True
     _links: ClassVar[list[type[AbstractLink]]] = [
         LogitLink,
         ProbitLink,
@@ -546,11 +551,6 @@ class Binomial(ExponentialDispersionFamily):
         """
         self.glink = glink
         self.n_trials = n_trials
-
-    def init_nuisance(self, *, disp: Array | None = None, aux: Array | None = None) -> tuple[Array, None]:
-        """Keep unit dispersion regardless of the warm start."""
-        del disp, aux
-        return jnp.array(1.0), None
 
     def calc_weight(
         self,
@@ -707,6 +707,7 @@ class Poisson(ExponentialDispersionFamily):
 
     glink: AbstractLink = LogLink()
     is_discrete: ClassVar[bool] = True
+    _fixed_dispersion: ClassVar[bool] = True
     _links: ClassVar[list[type[AbstractLink]]] = [IdentityLink, LogLink, SqrtLink]
     _bounds: ClassVar[tuple[float, float]] = (jnp.finfo(float).tiny, jnp.inf)
 
@@ -718,11 +719,6 @@ class Poisson(ExponentialDispersionFamily):
         - `glink`: link function (default: `LogLink()`).
         """
         self.glink = glink
-
-    def init_nuisance(self, *, disp: Array | None = None, aux: Array | None = None) -> tuple[Array, None]:
-        """Keep unit dispersion regardless of the warm start."""
-        del disp, aux
-        return jnp.array(1.0), None
 
     def negloglikelihood(
         self,
@@ -841,6 +837,7 @@ class NegativeBinomial(ExponentialDispersionFamily):
 
     glink: AbstractLink = LogLink()
     is_discrete: ClassVar[bool] = True
+    _fixed_dispersion: ClassVar[bool] = True
     _links: ClassVar[list[type[AbstractLink]]] = [IdentityLink, LogLink, PowerLink]
     _bounds: ClassVar[tuple[float, float]] = (jnp.finfo(float).tiny, jnp.inf)
 
@@ -1034,20 +1031,15 @@ class NegativeBinomial(ExponentialDispersionFamily):
         candidate = trial(halvings)
         return jnp.array(1.0), jnp.where(acceptable(candidate), candidate, alpha)
 
-    def init_nuisance(self, *, disp: Array | None = None, aux: Array | None = None) -> tuple[Array, Array]:
-        r"""Initialize Negative Binomial overdispersion $\alpha$.
-
-        **Arguments:**
-
-        - `disp`: ignored because GLM dispersion is fixed at 1.0.
-        - `aux`: optional starting value for $\alpha$. Defaults to 0.1.
+    def init_nuisance(self) -> tuple[Array, Array]:
+        r"""Return the default Negative Binomial nuisance parameters.
 
         **Returns:**
 
-        The starting pair `(1.0, alpha)`.
+        The pair `(1.0, 0.1)`. GLM dispersion is fixed at 1.0 and
+        overdispersion $\alpha$ starts at 0.1.
         """
-        del disp
-        return jnp.array(1.0), jnp.array(0.1) if aux is None else aux
+        return jnp.array(1.0), jnp.array(0.1)
 
     def cdf(
         self,
