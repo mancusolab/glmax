@@ -878,6 +878,7 @@ class NegativeBinomial(ExponentialDispersionFamily):
         if not isinstance(self.glink, LogLink):
             return super().calc_weight(eta, disp, aux)
 
+        # With the log link, mu = exp(eta) and 1 / mu = exp(-eta).
         alpha = _resolve_aux(disp, aux)
         mu = self.glink.inverse(eta)
         tiny = jnp.finfo(mu.dtype).tiny
