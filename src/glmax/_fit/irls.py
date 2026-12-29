@@ -2,7 +2,7 @@
 
 """IRLS optimizer kernels and default fitter strategy."""
 
-from typing import cast, NamedTuple
+from typing import cast, ClassVar, NamedTuple
 
 import jax.numpy as jnp
 import lineax as lx
@@ -10,7 +10,7 @@ import lineax as lx
 from jax import Array, lax
 
 from ..family import ExponentialDispersionFamily
-from .types import _initial_nuisance, AbstractFitter, FitResult, Params
+from .types import AbstractFitter, FitResult, Params
 
 
 __all__ = ["IRLSFitter"]
@@ -117,6 +117,7 @@ class IRLSFitter(AbstractFitter, strict=True):
     [`glmax.NewtonFitter`][] if you want automatic backtracking line search.
     """
 
+    _initializes_nuisance: ClassVar[bool] = True
     solver: lx.AbstractLinearSolver
     step_size: float
     tol: float
@@ -177,8 +178,13 @@ class IRLSFitter(AbstractFitter, strict=True):
         [`glmax.FitResult`][] with converged parameters, fit artifacts, and
         convergence metadata.
         """
-        disp_init, aux_init = _initial_nuisance(family, init)
-        eta_init = family.init_eta(y) if init is None else X @ init.beta + offset
+        if init is None:
+            eta_init = family.init_eta(y)
+            disp_init, aux_init = family.init_nuisance()
+        else:
+            eta_init = X @ init.beta + offset
+            disp_init, aux_init = family._warm_start_nuisance(init.disp, init.aux)
+
         irls_state = _irls(
             X,
             y,

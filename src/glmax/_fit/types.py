@@ -1,14 +1,14 @@
 # pattern: Functional Core
 
 from abc import abstractmethod
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 import equinox as eqx
 import lineax as lx
 
 from jax import Array, numpy as jnp
 
-from ..family import Binomial, ExponentialDispersionFamily, NegativeBinomial, Poisson
+from ..family import ExponentialDispersionFamily
 
 
 class Params(NamedTuple):
@@ -32,17 +32,6 @@ class Params(NamedTuple):
     beta: Array
     disp: Array
     aux: Array | None
-
-
-def _initial_nuisance(family: ExponentialDispersionFamily, init: Params | None) -> tuple[Array, Array | None]:
-    """Apply warm starts only to nuisance parameters the family can vary."""
-    disp, aux = family.init_nuisance()
-    if init is not None:
-        if not isinstance(family, (Binomial, Poisson, NegativeBinomial)):
-            disp = init.disp
-        if aux is not None and init.aux is not None:
-            aux = init.aux
-    return disp, aux
 
 
 class FitResult(eqx.Module, strict=True):
@@ -280,6 +269,8 @@ class AbstractFitter(eqx.Module, strict=True):
     and implement `fit`. The default concrete strategy is `IRLSFitter`.
     """
 
+    # Custom fitters receive family-normalized warm starts by default.
+    _initializes_nuisance: ClassVar[bool] = False
     solver: eqx.AbstractVar[lx.AbstractLinearSolver]
     step_size: eqx.AbstractVar[float]
     tol: eqx.AbstractVar[float]

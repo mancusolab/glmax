@@ -539,8 +539,11 @@ def test_fit_boundary_rejects_raw_data_and_non_params_init() -> None:
         glmax.fit(Gaussian(), jnp.ones((3, 1)), jnp.ones(3), init=jnp.zeros(1))
 
 
-@pytest.mark.parametrize("family", [Gaussian(), Gamma(), Poisson(), Binomial()])
-def test_fit_ignores_aux_for_families_without_aux_state_before_custom_fitter(family) -> None:
+@pytest.mark.parametrize(
+    ("family", "expected_disp"),
+    [(Gaussian(), 7.0), (Gamma(), 7.0), (Poisson(), 1.0), (Binomial(), 1.0)],
+)
+def test_fit_prepares_nuisance_warm_start_before_custom_fitter(family, expected_disp) -> None:
     seen = {"called": False}
 
     class RecordingFitter(AbstractFitter, strict=True):
@@ -577,14 +580,14 @@ def test_fit_ignores_aux_for_families_without_aux_state_before_custom_fitter(fam
 
     X = jnp.ones((3, 1))
     y = jnp.ones(3)
-    init = Params(beta=jnp.zeros(1), disp=jnp.array(1.0), aux=jnp.array(0.2))
+    init = Params(beta=jnp.zeros(1), disp=jnp.array(7.0), aux=jnp.array(0.2))
 
     result = glmax.fit(family, X, y, init=init, fitter=RecordingFitter())
 
     assert isinstance(result, FittedGLM)
     assert seen["called"]
     assert result.params.aux is None
-    assert jnp.allclose(result.params.disp, jnp.array(1.0))
+    assert result.params.disp == expected_disp
 
 
 def test_fitter_is_abstract_equinox_model() -> None:
@@ -656,6 +659,26 @@ def test_public_fit_matches_single_canonicalization_reference_for_non_idempotent
     assert jnp.allclose(second.params.aux, first.params.aux)
     assert jnp.allclose(inferred.params.disp, first.params.disp)
     assert jnp.allclose(inferred.params.aux, first.params.aux)
+
+
+@pytest.mark.parametrize("fitter", [IRLSFitter(), glmax.NewtonFitter()])
+@pytest.mark.parametrize("direct", [False, True])
+def test_family_initializes_warm_start_once(fitter, direct) -> None:
+    class WarmStartFamily(_AuxSensitiveIRLSFamily):
+        def init_nuisance(self, *, disp=None, aux=None):
+            # A second initialization would increment the seed twice.
+            return jnp.array(1.0), jnp.array(0.0) if aux is None else aux + 1.0
+
+    family = WarmStartFamily()
+    X = jnp.ones((3, 1))
+    y = jnp.array([1.0, 2.0, 3.0])
+    init = Params(jnp.array([1.0]), jnp.array(7.0), jnp.array(2.0))
+    if direct:
+        result = fitter.fit(family, X, y, jnp.zeros_like(y), init=init)
+    else:
+        result = glmax.fit(family, X, y, init=init, fitter=fitter)
+    assert result.params.disp == 1.0
+    assert result.params.aux == 3.0
 
 
 def test_default_fitter_initializes_aux_for_aux_aware_families() -> None:

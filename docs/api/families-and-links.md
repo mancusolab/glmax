@@ -10,14 +10,15 @@ fitted = glmax.fit(glmax.Poisson(), X, y)               # log link by default
 fitted = glmax.fit(glmax.Binomial(glmax.ProbitLink()), X, y)  # explicit link
 ```
 
-The family determines how the linear predictor $\eta = X\beta$ maps to the
+The family determines how the linear predictor $\eta = X\beta + \mathrm{offset}$ maps to the
 mean response $\mu = \mathrm{E}[Y \mid X]$, how the variance scales with
 $\mu$, and how [`glmax.Params`](fit/index.md#glmax.Params) fields are interpreted:
 
-- `disp` is the GLM dispersion $\phi$. Gaussian and Gamma use it as EDM
-  dispersion; Poisson, Binomial, and Negative Binomial canonicalize it to `1.0`.
-- `aux` carries optional family-specific state. Negative Binomial stores its
-  overdispersion `alpha` in `aux` while canonical `disp` remains `1.0`.
+- `disp` is the GLM dispersion $\phi$. Gaussian, Gamma, and Inverse Gaussian
+  accept a starting dispersion. Poisson, Binomial, and Negative Binomial
+  keep it fixed at `1.0` even when a warm start supplies another value.
+- `aux` carries optional family-specific state. Negative Binomial uses it
+  for overdispersion $\alpha$, which starts at `0.1` if omitted.
 
 !!! warning "Response means are not always inverse-link values"
     For most families, the inverse link is the response mean:
@@ -40,6 +41,13 @@ $\mu$, and how [`glmax.Params`](fit/index.md#glmax.Params) fields are interprete
 `ExponentialDispersionFamily` defines the common interface that fitting,
 inference, diagnostics, and prediction rely on. Concrete families implement
 this contract.
+
+Both fitters use `family.init_nuisance()` for default starting values.
+Custom families can override `init_nuisance(self, *, disp=None, aux=None)`
+to decide which warm-start values to use. The method returns the initial
+`(disp, aux)` pair. Existing overrides that accept no arguments still work.
+During fitting, they keep the supplied dispersion and accept a supplied
+auxiliary value only if the family defines an auxiliary default.
 
 !!! warning "`negloglikelihood` returns contributions"
     `negloglikelihood(y, eta, disp, aux)` returns per-observation negative

@@ -2,7 +2,7 @@
 
 """Fisher scoring Newton optimizer kernel and fitter strategy."""
 
-from typing import cast, NamedTuple
+from typing import cast, ClassVar, NamedTuple
 
 import jax.numpy as jnp
 import lineax as lx
@@ -10,7 +10,7 @@ import lineax as lx
 from jax import Array, lax
 
 from ..family import ExponentialDispersionFamily
-from .types import _initial_nuisance, AbstractFitter, FitResult, Params
+from .types import AbstractFitter, FitResult, Params
 
 
 __all__ = ["NewtonFitter"]
@@ -148,6 +148,7 @@ class NewtonFitter(AbstractFitter, strict=True):
     `converged=False` and `objective_delta=NaN`.
     """
 
+    _initializes_nuisance: ClassVar[bool] = True
     solver: lx.AbstractLinearSolver
     step_size: float
     tol: float
@@ -219,14 +220,15 @@ class NewtonFitter(AbstractFitter, strict=True):
         [`glmax.FitResult`][] with converged parameters, fit artifacts, and
         convergence metadata.
         """
-        disp_init, aux_init = _initial_nuisance(family, init)
         solver = self.solver if isinstance(self.solver, lx.QR | lx.SVD) else lx.Normal(self.solver)
         if init is None:
             # Project the full starting predictor onto the model X @ beta + offset.
             target = family.init_eta(y) - offset
             beta_init = lx.linear_solve(lx.MatrixLinearOperator(X), target, solver=solver).value
+            disp_init, aux_init = family.init_nuisance()
         else:
             beta_init = init.beta
+            disp_init, aux_init = family._warm_start_nuisance(init.disp, init.aux)
 
         newton_state = _newton(
             X,

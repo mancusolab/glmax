@@ -13,12 +13,7 @@ from jaxtyping import ArrayLike
 from .._misc import default_floating_dtype, inexact_asarray
 from ..family import ExponentialDispersionFamily
 from .irls import IRLSFitter
-from .types import (
-    _initial_nuisance,
-    AbstractFitter,
-    FittedGLM,
-    Params,
-)
+from .types import AbstractFitter, FittedGLM, Params
 
 
 __all__ = ["fit", "predict"]
@@ -237,7 +232,9 @@ def fit(
     )
 
     if init is not None:
-        disp, aux = _initial_nuisance(family, init)
+        disp, aux = init.disp, init.aux
+        if not fitter._initializes_nuisance:
+            disp, aux = family._warm_start_nuisance(disp, aux)
         init = Params(
             beta=jnp.asarray(init.beta, dtype=dtype),
             disp=jnp.asarray(disp, dtype=dtype),

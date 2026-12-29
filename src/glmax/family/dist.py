@@ -1,6 +1,7 @@
 # pattern: Functional Core
 
 from abc import abstractmethod
+from inspect import signature
 from typing import ClassVar, TYPE_CHECKING
 
 import equinox as eqx
@@ -260,15 +261,11 @@ class ExponentialDispersionFamily(eqx.Module):
         step_size: Scalar = 1.0,
         aux: Scalar | None = None,
     ) -> tuple[Array, Array | None]:
-        r"""Apply one nuisance-parameter update step inside the IRLS loop.
+        r"""Update nuisance parameters during one fitting iteration.
 
-        Returns the updated `(disp, aux)` pair.  The base implementation is a
-        no-op identity: it returns `(disp, aux)` unchanged.  Families that
-        estimate a nuisance parameter override this method and update whichever
-        slot they own: `disp` for families with free dispersion $\phi$, and
-        `aux` for structural-parameter families with auxiliary state $a$. The
-        base implementation simply returns the incoming nuisance state
-        unchanged.
+        The default implementation keeps both parameters unchanged. Families
+        that estimate dispersion $\phi$ or an auxiliary parameter override this
+        method to update the corresponding value.
 
         **Arguments:**
 
@@ -276,7 +273,7 @@ class ExponentialDispersionFamily(eqx.Module):
         - `y`: observed responses, shape `(n,)`.
         - `eta`: linear predictor at current iteration, shape `(n,)`.
         - `disp`: current EDM dispersion scalar.
-        - `step_size`: IRLS step-size multiplier.
+        - `step_size`: step-size multiplier for the nuisance update.
         - `aux`: optional family-specific auxiliary scalar.
 
         **Returns:**
@@ -286,16 +283,30 @@ class ExponentialDispersionFamily(eqx.Module):
         del X, y, eta, step_size
         return disp, aux
 
-    def init_nuisance(self) -> tuple[Array, Array | None]:
-        r"""Return the default ``(disp, aux)`` pair used to seed the IRLS loop.
+    def init_nuisance(self, *, disp: Array | None = None, aux: Array | None = None) -> tuple[Array, Array | None]:
+        r"""Initialize the family nuisance parameters for either fitter.
 
-        This returns the initial nuisance state $(\phi_0, a_0)$.
+        **Arguments:**
+
+        - `disp`: optional starting dispersion. Families with fixed dispersion
+          ignore this value.
+        - `aux`: optional starting value for a family-specific parameter.
+          Families without auxiliary state ignore this value.
 
         **Returns:**
 
-        ``(jnp.array(1.0), None)`` for families without auxiliary state.
+        The starting `(disp, aux)` pair. By default, dispersion starts at
+        the supplied value or 1.0, and the auxiliary parameter is absent.
         """
-        return jnp.array(1.0), None
+        del aux
+        return jnp.array(1.0) if disp is None else disp, None
+
+    def _warm_start_nuisance(self, disp: Array, aux: Array | None) -> tuple[Array, Array | None]:
+        # Older custom families only expose defaults through init_nuisance(self).
+        if len(signature(type(self).init_nuisance).parameters) == 1:
+            _, default_aux = self.init_nuisance()
+            return disp, default_aux if default_aux is None or aux is None else aux
+        return self.init_nuisance(disp=disp, aux=aux)
 
 
 class Gaussian(ExponentialDispersionFamily):
@@ -536,6 +547,11 @@ class Binomial(ExponentialDispersionFamily):
         self.glink = glink
         self.n_trials = n_trials
 
+    def init_nuisance(self, *, disp: Array | None = None, aux: Array | None = None) -> tuple[Array, None]:
+        """Keep unit dispersion regardless of the warm start."""
+        del disp, aux
+        return jnp.array(1.0), None
+
     def calc_weight(
         self,
         eta: Array,
@@ -702,6 +718,11 @@ class Poisson(ExponentialDispersionFamily):
         - `glink`: link function (default: `LogLink()`).
         """
         self.glink = glink
+
+    def init_nuisance(self, *, disp: Array | None = None, aux: Array | None = None) -> tuple[Array, None]:
+        """Keep unit dispersion regardless of the warm start."""
+        del disp, aux
+        return jnp.array(1.0), None
 
     def negloglikelihood(
         self,
@@ -1013,18 +1034,20 @@ class NegativeBinomial(ExponentialDispersionFamily):
         candidate = trial(halvings)
         return jnp.array(1.0), jnp.where(acceptable(candidate), candidate, alpha)
 
-    def init_nuisance(self) -> tuple[Array, Array]:
-        r"""Return the default ``(disp, aux)`` pair for NegativeBinomial.
+    def init_nuisance(self, *, disp: Array | None = None, aux: Array | None = None) -> tuple[Array, Array]:
+        r"""Initialize Negative Binomial overdispersion $\alpha$.
 
-        The default nuisance state is $(1.0, 0.1)$, where `aux = 0.1`
-        initializes the overdispersion parameter $\alpha$.
+        **Arguments:**
+
+        - `disp`: ignored because GLM dispersion is fixed at 1.0.
+        - `aux`: optional starting value for $\alpha$. Defaults to 0.1.
 
         **Returns:**
 
-        ``(jnp.array(1.0), jnp.array(0.1))`` — ``disp`` is always 1.0 for NB;
-        ``aux`` is the initial overdispersion seed ``alpha = 0.1``.
+        The starting pair `(1.0, alpha)`.
         """
-        return jnp.array(1.0), jnp.array(0.1)
+        del disp
+        return jnp.array(1.0), jnp.array(0.1) if aux is None else aux
 
     def cdf(
         self,
