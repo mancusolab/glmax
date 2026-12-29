@@ -67,11 +67,16 @@ def _newton(
         # is s * gradient^T delta_beta = s * ||sqrt(W) X delta_beta||^2.
         gradient = X.T @ (weight * r)
         grad_dot_delta = jnp.dot(gradient, delta_beta)
+        roundoff = jnp.finfo(objective.dtype).eps * jnp.abs(objective)
 
         def acceptable(s, obj):
             # With nuisance parameters fixed, Armijo requires a finite trial
             # NLL that achieves at least armijo_c of the predicted decrease.
-            return jnp.isfinite(obj) & (obj <= objective - armijo_c * s * grad_dot_delta)
+            bound = objective - armijo_c * s * grad_dot_delta
+            # When the required decrease rounds away, a rounding error in
+            # the trial NLL must not block the nuisance update.
+            tied = (bound == objective) & (jnp.abs(obj - objective) <= roundoff)
+            return jnp.isfinite(obj) & ((obj <= bound) | tied)
 
         def armijo_cond(ls_val: tuple) -> Array:
             s, obj, step = ls_val
@@ -139,7 +144,9 @@ class NewtonFitter(AbstractFitter, strict=True):
     where $W = \text{diag}(w)$ are the GLM working weights from
     [`glmax.ExponentialDispersionFamily.calc_weight`][]. Step size is chosen by
     backtracking Armijo: starting from `step_size` and shrinking by
-    `armijo_factor` until the sufficient-decrease condition holds.
+    `armijo_factor` until the sufficient-decrease condition holds. If the
+    required decrease rounds away, the line search allows a relative
+    discrepancy of one machine epsilon in the objective.
 
     **Failure Modes:**
 

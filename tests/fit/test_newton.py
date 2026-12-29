@@ -276,13 +276,29 @@ def test_newton_backtracks_invalid_binomial_probability():
     assert_allclose(fitted.mu, 0.5, atol=1e-6)
 
 
-def test_newton_exhausted_backtracking_keeps_last_valid_fit():
+@pytest.mark.parametrize(("count", "alpha"), [(4.0, 2.0), (8.0, 1.0)])
+def test_newton_updates_alpha_at_stationary_intercept(count, alpha):
+    # The sample mean is optimal for every alpha, even when alpha still needs to move.
+    y = jnp.array([0.0, 0.0, 0.0, count])
+    init = glmax.Params(jnp.log(y.mean())[None], jnp.array(1.0), jnp.array(alpha))
+    fitted = glmax.fit(glmax.NegativeBinomial(), jnp.ones((4, 1)), y, init=init, fitter=NewtonFitter(max_iter=1))
+
+    assert_allclose(fitted.beta, init.beta, atol=1e-14)
+    assert fitted.params.aux > init.aux
+    assert fitted.objective_delta < 0
+
+
+@pytest.mark.parametrize("beta", [1.0, 3.0 + 1e-9])
+def test_newton_exhausted_backtracking_keeps_last_valid_fit(beta):
+    # Near the optimum at 3, the Armijo bound rounds to the current NLL
+    # but even the smallest trial still increases it beyond roundoff.
     y = jnp.array([1.0, 2.0, 3.0, 6.0])
-    init = glmax.Params(beta=jnp.array([1.0]), disp=jnp.array(1.0), aux=None)
+    init = glmax.Params(beta=jnp.array([beta]), disp=jnp.array(1.0), aux=None)
     fitter = NewtonFitter(step_size=1e12)
     fitted = glmax.fit(Gaussian(), jnp.ones((4, 1)), y, init=init, fitter=fitter)
     assert not fitted.converged
     assert fitted.num_iters == 1
     assert_allclose(fitted.beta, init.beta)
     assert_allclose(fitted.params.disp, init.disp)
-    assert_allclose(fitted.objective, Gaussian().negloglikelihood(y, jnp.ones_like(y), init.disp).sum())
+    assert jnp.isnan(fitted.objective_delta)
+    assert_allclose(fitted.objective, Gaussian().negloglikelihood(y, jnp.full_like(y, beta), init.disp).sum())
