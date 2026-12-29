@@ -202,6 +202,7 @@ def test_binomial_n_trials_matches_statsmodels(n_trials):
     [
         ([0, 1, 1, 10], None),
         ([0, 1, 1, 10], 1e-6),
+        ([0, 1, 1, 10], 1e-9),
         ([0, 0, 0, 12], None),
         ([1, 1, 2, 4, 5, 30], None),
     ],

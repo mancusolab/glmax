@@ -896,3 +896,69 @@ def test_irls_joint_warm_start_converges_in_one_step_at_optimum():
     assert_allclose(warm.beta, fitted.beta, atol=1e-7)
     assert_allclose(warm.params.aux, fitted.params.aux, rtol=1e-5)
     assert warm.converged
+
+
+@pytest.mark.parametrize(("counts", "converged"), [([0, 1, 1, 2], True), ([0, 0, 0, 4], False)])
+def test_nb2_stationarity_at_alpha_floor(counts, converged):
+    # Both means are optimal. A vanishing step masks the feasible descent
+    # direction in alpha for the overdispersed sample.
+    init = Params(jnp.zeros(1), jnp.array(1.0), jnp.array(1e-9))
+    fitter = IRLSFitter(step_size=1e-30, max_iter=2)
+    result = glmax.fit(NegativeBinomial(), jnp.ones((4, 1)), jnp.array(counts), init=init, fitter=fitter)
+    assert bool(result.converged) == converged
+
+
+@pytest.mark.parametrize("fitter", [IRLSFitter, glmax.NewtonFitter])
+def test_nb2_stalled_coefficients_are_not_stationary(fitter):
+    # The dispersion is at its constrained optimum but the mean should be 1.
+    init = Params(jnp.array([jnp.log(1.5)]), jnp.array(1.0), jnp.array(1e-9))
+    result = glmax.fit(
+        NegativeBinomial(), jnp.ones((4, 1)), jnp.ones(4), init=init, fitter=fitter(step_size=1e-30, max_iter=2)
+    )
+    assert not result.converged
+
+
+def test_nb2_stalled_at_alpha_ceiling():
+    init = Params(jnp.zeros(1), jnp.array(1.0), jnp.array(1e9))
+    fitter = IRLSFitter(step_size=1e-30, max_iter=2)
+    result = glmax.fit(NegativeBinomial(), jnp.ones((4, 1)), jnp.ones(4), init=init, fitter=fitter)
+    assert not result.converged
+
+
+@pytest.mark.parametrize("fitter", [IRLSFitter(max_iter=1), glmax.NewtonFitter(max_iter=1)])
+@pytest.mark.parametrize("count", [1.0, 4.0])
+def test_nb2_underflowing_mean_does_not_erase_score(fitter, count):
+    init = Params(jnp.zeros(1), jnp.array(1.0), jnp.array(1e-9))
+    # The first observation contributes its count even when exp(eta) underflows.
+    result = glmax.fit(
+        NegativeBinomial(),
+        jnp.ones((2, 1)),
+        jnp.full(2, count),
+        offset=jnp.array([-800.0, jnp.log(count)]),
+        init=init,
+        fitter=fitter,
+    )
+    assert not result.converged
+    assert_allclose(result.beta, [1.0], rtol=1e-6)
+
+
+def test_nb2_float32_newton_recovers_from_tiny_alpha():
+    with jax.enable_x64(False):
+        y = jnp.array([0.0, 1.0, 1.0, 10.0])
+        init = Params(jnp.log(y.mean())[None], jnp.array(1.0), jnp.array(1e-9))
+        result = glmax.fit(NegativeBinomial(), jnp.ones((4, 1)), y, init=init, fitter=glmax.NewtonFitter())
+        assert result.converged
+        assert result.params.aux.dtype == jnp.float32
+        assert_allclose(result.params.aux, 1.651, rtol=1e-4)
+
+
+@pytest.mark.parametrize("fitter", [IRLSFitter(max_iter=1), glmax.NewtonFitter(max_iter=1)])
+@pytest.mark.parametrize(("use_x64", "offset"), [(False, 88.0), (True, 709.0)])
+def test_nb2_tiny_reciprocal_mean_does_not_erase_score(fitter, use_x64, offset):
+    with jax.enable_x64(use_x64):
+        init = Params(jnp.zeros(1), jnp.array(1.0), jnp.array(1.0))
+        result = glmax.fit(NegativeBinomial(), jnp.ones((2, 1)), jnp.ones(2), offset=offset, init=init, fitter=fitter)
+        # The log-link residual y / mu - 1 tends to -1 even when 1 / mu rounds to zero.
+        assert_allclose(result.beta, [-1.0], rtol=1e-6)
+        assert_allclose(result.score_residual, -1.0, rtol=1e-6)
+        assert not result.converged

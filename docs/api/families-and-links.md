@@ -110,6 +110,13 @@ auxiliary value only if the family defines an auxiliary default. Override
 
 ---
 
+The Negative Binomial likelihood uses $\operatorname{Var}(Y)=\mu+\alpha\mu^2$.
+At `aux=0`, `negloglikelihood` evaluates the Poisson limit, including the
+first and second derivatives with respect to $\alpha$. Fitting keeps
+$\alpha$ positive and bounds updates to $[10^{-9},10^9]$.
+With the log link, the working weight is $1/(1/\mu+\alpha)$, which avoids
+squaring large means.
+
 ::: glmax.NegativeBinomial
     options:
         members:

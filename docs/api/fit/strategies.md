@@ -20,6 +20,18 @@ projects `family.init_eta(y) - offset` onto the columns of `X` by least squares.
 With a warm start, both fitters use `X @ init.beta + offset` as the initial
 predictor.
 
+## Negative Binomial convergence
+
+Once the objective and parameters stabilize, both fitters check the gradients
+at the accepted coefficients and overdispersion. Each coefficient gradient
+is scaled by the root mean square of its design column. The overdispersion
+check uses the derivative with respect to $\alpha$ because multiplying it
+by $\alpha$ can hide a descent direction near zero. At either bound, the
+check ignores directions that would move outside the allowed interval.
+Above $\alpha=1$, the check also uses the log-scale derivative so large
+overdispersion cannot hide a relative improvement. The resulting absolute
+gradients per observation must be within `tol`.
+
 ## Fitter strategies
 
 ??? abstract "`glmax.AbstractFitter`"

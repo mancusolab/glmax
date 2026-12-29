@@ -50,9 +50,9 @@ def _irls(
 
     def body_fun(val: tuple[Array, ...]):
         objective, _, num_iter, beta, eta, disp, aux, _ = val
-        mu, g_deriv, weight = family.calc_weight(eta, disp, aux)
+        residual, weight = family._working_residual_and_weight(y, eta, disp, aux)
         # The weighted solve targets X @ beta, so remove the known offset from eta.
-        z = (eta - offset) + step_size * g_deriv * (y - mu)
+        z = (eta - offset) + step_size * residual
 
         # Scale rows directly to avoid materializing a diagonal weight matrix.
         sqrt_w = jnp.sqrt(weight)
@@ -73,6 +73,11 @@ def _irls(
                 lambda: jnp.allclose(beta_new, beta, rtol=tol),
             )
             params_stable = fit_stable & jnp.isclose(aux_new, aux, rtol=tol, atol=0)
+            params_stable = lax.cond(
+                params_stable & (jnp.abs(diff) <= tol),
+                lambda: family._joint_stationary(X, y, eta_new, aux_new, tol),
+                lambda: params_stable,
+            )
         return objective_new, diff, num_iter + 1, beta_new, eta_new, disp_new, aux_new, params_stable
 
     def cond_fun(val: tuple):
@@ -139,7 +144,8 @@ class IRLSFitter(AbstractFitter, strict=True):
         - `step_size`: IRLS update step-size multiplier. Defaults to `1.0`.
         - `tol`: tolerance on absolute objective change. For joint estimation,
           also check relative changes in the auxiliary parameter and coefficients
-          (the linear predictor on the first step). Defaults to `1e-3`.
+          (the linear predictor on the first step). Negative Binomial also
+          checks scaled gradients per observation. Defaults to `1e-3`.
         - `max_iter`: maximum number of IRLS iterations. Defaults to `1000`.
           Zero returns the supplied coefficients or zeros with `converged=False`.
         """
@@ -205,8 +211,7 @@ class IRLSFitter(AbstractFitter, strict=True):
         eta = X @ beta + offset
         if self.max_iter == 0:
             objective = jnp.sum(family.negloglikelihood(y, eta, disp, aux))
-        mu_fit, link_deriv, weight = family.calc_weight(eta, disp, aux)
-        score_residual = (y - mu_fit) * link_deriv
+        score_residual, weight = family._working_residual_and_weight(y, eta, disp, aux)
         mu = family.response_mean(eta, disp, aux)
         beta = jnp.ravel(beta)
 

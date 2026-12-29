@@ -129,3 +129,42 @@ def test_negative_binomial_alpha_sensitivity_at_optimum(fitter):
     h = 1e-3
     expected = (alpha(y.at[-1].add(h)) - alpha(y.at[-1].add(-h))) / (2 * h)
     assert jnp.allclose(jax.grad(alpha)(y)[-1], expected, rtol=1e-3)
+
+
+def test_nb2_intercept_sensitivity_includes_zero_counts():
+    y = jnp.array([0.0, 1.0, 1.0, 10.0])
+    X = jnp.ones((y.size, 1))
+
+    def intercept(counts):
+        return glmax.fit(glmax.NegativeBinomial(), X, counts).beta[0]
+
+    # The intercept is log(mean(y)), including at a zero individual count.
+    assert jnp.allclose(jax.grad(intercept)(y), 1 / y.sum())
+
+
+def test_nb2_small_mean_residual_gradient():
+    with jax.enable_x64(False):
+        X = jnp.ones((2, 1))
+        offset = jnp.array([-50.0, 0.0])
+        init = glmax.Params(jnp.zeros(1), jnp.array(1.0), jnp.array(1e-9))
+
+        def residual(y):
+            fitted = glmax.fit(glmax.NegativeBinomial(), X, y, offset=offset, init=init)
+            return fitted.score_residual[0]
+
+        # In the Poisson limit the first mean is sum(y) / (1 + exp(50)).
+        expected = (1 + jnp.exp(50.0)) * jnp.array([0.25, -0.25])
+        assert jnp.allclose(jax.grad(residual)(jnp.ones(2)), expected, rtol=1e-5)
+
+
+def test_nb2_weight_sensitivity_includes_fitted_alpha():
+    X = jnp.ones((4, 1))
+    y = jnp.array([0.0, 1.0, 1.0, 10.0])
+
+    def weight(counts):
+        return glmax.fit(glmax.NegativeBinomial(), X, counts).glm_wt[0]
+
+    # A larger outlier raises both the mean and alpha. Here the weight falls.
+    h = 1e-3
+    expected = (weight(y.at[-1].add(h)) - weight(y.at[-1].add(-h))) / (2 * h)
+    assert jnp.allclose(jax.grad(weight)(y)[-1], expected, rtol=1e-3)

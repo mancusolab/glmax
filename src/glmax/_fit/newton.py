@@ -51,12 +51,12 @@ def _newton(
     def body_fun(val: tuple[Array, ...]):
         objective, diff, num_iter, beta, eta, disp, aux, _ = val
 
-        mu, g_deriv, weight = family.calc_weight(eta, disp, aux)
+        residual, weight = family._working_residual_and_weight(y, eta, disp, aux)
 
         # Newton direction: solve (X^T W X) delta = X^T [w * g'(mu) * (mu - y)].
         # Expressed as weighted normal equations: (W^{1/2} X)^T (W^{1/2} X) delta
         #   = (W^{1/2} X)^T (W^{1/2} r) where r = g'(mu) * (mu - y).
-        r = g_deriv * (mu - y)
+        r = -residual
 
         sqrt_w = jnp.sqrt(weight)
         A = lx.MatrixLinearOperator(X * sqrt_w[:, jnp.newaxis])
@@ -78,6 +78,13 @@ def _newton(
             tied = (bound == objective) & (jnp.abs(obj - objective) <= roundoff)
             return jnp.isfinite(obj) & ((obj <= bound) | tied)
 
+        def trial_objective(s):
+            beta_try = beta - s * delta_beta
+            # If the step changes no coefficients, the objective is identical.
+            # Recomputing it in a different reduction can introduce several ulps.
+            trial = objective_fn(X @ beta_try + offset, disp, aux)
+            return jnp.where(jnp.all(beta_try == beta), objective, trial)
+
         def armijo_cond(ls_val: tuple) -> Array:
             s, obj, step = ls_val
             return ~acceptable(s, obj) & (step < armijo_max_steps)
@@ -85,14 +92,9 @@ def _newton(
         def armijo_body(ls_val: tuple) -> tuple:
             s, _, step = ls_val
             s_new = s * armijo_factor
-            beta_try = beta - s_new * delta_beta
-            eta_try = X @ beta_try + offset
-            obj_try = objective_fn(eta_try, disp, aux)
-            return s_new, obj_try, step + 1
+            return s_new, trial_objective(s_new), step + 1
 
-        s0 = step_size
-        obj0 = objective_fn(X @ (beta - s0 * delta_beta) + offset, disp, aux)
-        s, obj, _ = lax.while_loop(armijo_cond, armijo_body, (s0, obj0, 0))
+        s, obj, _ = lax.while_loop(armijo_cond, armijo_body, (step_size, trial_objective(step_size), 0))
 
         def accept():
             beta_new = beta - s * delta_beta
@@ -102,10 +104,15 @@ def _newton(
             disp_new, aux_new = family.update_nuisance(X, y, eta_new, disp, 1.0, aux=aux)
             # The next line search needs the objective at the updated nuisance values.
             objective_new = objective_fn(eta_new, disp_new, aux_new)
-            params_stable = aux is None or (
-                jnp.isclose(aux_new, aux, rtol=tol, atol=0) & jnp.allclose(beta_new, beta, rtol=tol)
-            )
             diff_new = objective_new - objective
+            params_stable = True
+            if aux is not None:
+                params_stable = jnp.isclose(aux_new, aux, rtol=tol, atol=0) & jnp.allclose(beta_new, beta, rtol=tol)
+                params_stable = lax.cond(
+                    params_stable & (jnp.abs(diff_new) <= tol),
+                    lambda: family._joint_stationary(X, y, eta_new, aux_new, tol),
+                    lambda: params_stable,
+                )
             return objective_new, diff_new, num_iter + 1, beta_new, eta_new, disp_new, aux_new, params_stable
 
         def reject():
@@ -182,7 +189,8 @@ class NewtonFitter(AbstractFitter, strict=True):
           Defaults to `1.0` (pure Newton step). Shrunk geometrically by
           `armijo_factor` until sufficient decrease is satisfied.
         - `tol`: tolerance on absolute objective change and relative change
-          in jointly estimated coefficients and auxiliary parameters. Defaults to `1e-6`.
+          in jointly estimated coefficients and auxiliary parameters. Negative Binomial
+          also checks scaled gradients per observation. Defaults to `1e-6`.
         - `max_iter`: maximum number of Newton iterations. Defaults to `200`.
         - `armijo_c`: sufficient-decrease constant $c$ in the Armijo condition
           $f(\beta - s\Delta\beta) \leq f(\beta) - cs \cdot \nabla f^\top
@@ -255,8 +263,7 @@ class NewtonFitter(AbstractFitter, strict=True):
         beta, n_iter, converged, disp, aux, objective, objective_delta = newton_state
 
         eta = X @ beta + offset
-        mu_fit, link_deriv, weight = family.calc_weight(eta, disp, aux)
-        score_residual = (y - mu_fit) * link_deriv
+        score_residual, weight = family._working_residual_and_weight(y, eta, disp, aux)
         mu = family.response_mean(eta, disp, aux)
         beta = jnp.ravel(beta)
 
