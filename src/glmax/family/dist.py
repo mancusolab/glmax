@@ -40,19 +40,14 @@ def _resolve_aux(disp: Scalar, aux: Scalar | None) -> Scalar:
 
 
 class ExponentialDispersionFamily(eqx.Module):
-    r"""Base class for generalized linear model response distributions.
+    r"""Abstract base for one-parameter exponential dispersion family distributions.
 
-    The linear predictor is $\eta = X\beta + \mathrm{offset}$. For most
-    families, the link $g$ relates $\eta$ to the conditional mean
-    $\mu = \mathbb{E}[Y \mid X]$ through $\eta = g(\mu)$. For grouped
-    Binomial data the link acts on the success probability.
-    `response_mean(eta, disp, aux)` always returns $\mu$ on the scale of `y`.
+    A GLM models the conditional mean $\mu = \mathrm{E}(Y \mid X)$ via a link
+    function $g$ such that $g(\mu) = \eta = X \beta + \mathrm{offset}$.
 
-    In an exponential dispersion model (EDM), the conditional variance is
-    $\operatorname{Var}(Y \mid X) = \phi V(\mu)$, where $V$ is the unit
-    variance function. `disp` stores the dispersion $\phi$. `aux` stores
-    an optional family parameter, such as the Negative Binomial
-    overdispersion $\alpha$.
+    Subclasses implement the family-specific density, variance function, and split
+    `(disp, aux)` handling, where `disp` stores the dispersion parameter $\phi$ and
+    `aux` stores optional family-specific state $a$.
     """
 
     glink: AbstractVar[AbstractLink]
@@ -97,10 +92,11 @@ class ExponentialDispersionFamily(eqx.Module):
 
     @abstractmethod
     def variance(self, mu: Array, disp: Scalar = 0.0, aux: Scalar | None = None) -> Array:
-        r"""Return the conditional variance $\phi V(\mu)$ on the response scale.
+        r"""Variance function $V(\mu)$.
 
-        This includes the dispersion `disp`. For grouped Binomial data,
-        `mu` is the expected number of successes.
+        This returns the family-specific variance expression evaluated at
+        the mean response $\mu$. The dispersion scalar $\phi$ is passed via
+        `disp` when the family uses it.
 
         **Arguments:**
 
@@ -173,8 +169,9 @@ class ExponentialDispersionFamily(eqx.Module):
     ) -> Array:
         r"""Draw samples from the family's distribution.
 
-        Each draw uses the distribution specified by the linear predictor
-        and the family's nuisance parameters.
+        Sampling uses the parameterization implied by the link-transformed
+        mean $\mu = g^{-1}(\eta)$ together with the family's dispersion
+        scalar $\phi$ and auxiliary state $a$ when present.
 
         **Arguments:**
 
@@ -194,12 +191,13 @@ class ExponentialDispersionFamily(eqx.Module):
         disp: Scalar = 0.0,
         aux: Scalar | None = None,
     ) -> tuple[Array, Array, Array]:
-        r"""Compute the mean, link derivative, and IRLS working weight.
+        r"""Compute IRLS weights.
 
-        For a link acting on the response mean, the working weight is
-        $w = 1 / (\phi V(\mu) [g'(\mu)]^2)$. The default implementation
-        clips the inverse-link value to the family's bounds and floors
-        the variance before division.
+        Clips $\mu$ to `_bounds` and variance to `(tiny, inf)` before
+        computing the working weights. This returns $(\mu, g'(\mu), w)$ where
+        $w = 1 / \left(V(\mu) [g'(\mu)]^2\right)$. Here $\mu$ is the mean
+        response, $V(\mu)$ is the family variance function, and $g$ is the
+        link function.
 
         **Arguments:**
 
@@ -209,9 +207,9 @@ class ExponentialDispersionFamily(eqx.Module):
 
         **Returns:**
 
-        Tuple `(mu, g_deriv, weight)` of arrays with shape `(n,)`.
-        For grouped Binomial data, the link acts on $p = \mu/N$, so the
-        derivative with respect to the expected count is $g'(p)/N$.
+        Tuple `(mu, g_deriv, weight)` each of shape `(n,)`, where
+        `g_deriv` is the per-sample link derivative $g'(\mu_i)$ and
+        `weight` is the per-sample GLM working weight $w_i = 1 / (V(\mu_i) [g'(\mu_i)]^2)$.
         """
         mu = jnp.clip(self.glink.inverse(eta), *self._bounds)
         v = jnp.clip(self.variance(mu, disp, aux=aux), min=jnp.finfo(float).tiny)
