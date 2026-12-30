@@ -1,8 +1,8 @@
 # pattern: Functional Core
 
-"""Per-observation NB2 likelihood, including its differentiable Poisson limit.
+"""NB2 likelihood and Riemannian overdispersion updates.
 
-The centering and small-argument expansions follow jaxqtl's NB2 implementation.
+The centering, series expansions, and variance geometry follow jaxqtl.
 """
 
 import math
@@ -99,3 +99,36 @@ def negloglikelihood(y: Array, log_mu: Array, alpha: Array) -> Array:
     centered = _large_count_terms(jnp.where(y >= 8, y, 8.0), log_mu, alpha, coefficient, penalty)
     nll = normalization + jnp.where(y >= 8, centered, ordinary)
     return jnp.where((alpha < 0) | (y < 0), jnp.inf, nll)
+
+
+def _exprel(x: Array) -> Array:
+    """Evaluate expm1(x) / x with differentiable limits at zero."""
+    small = jnp.abs(x) < 1e-3
+    z = jnp.where(small, x, 0.0)
+    series = 1 + z * (1 / 2 + z * (1 / 6 + z * (1 / 24 + z / 120)))
+    return jnp.where(small, series, jnp.expm1(x) / jnp.where(small, 1.0, x))
+
+
+def riemannian_direction(log_mu: Array, alpha: Array, score: Array, hessian: Array) -> tuple[Array, Array]:
+    """Return the NB2 variance-manifold direction and connection magnitude in alpha coordinates."""
+    # q is d log Var(Y) / d alpha at fixed mean. In alpha coordinates the
+    # metric is sum(q**2)/2 and the connection is -sum(q**3)/sum(q**2).
+    # This avoids subtracting the log-alpha score from its Hessian near zero.
+    q = jax.nn.sigmoid(jnp.log(alpha) + log_mu) / alpha
+    squared = q**2
+    total = jnp.sum(squared)
+    valid = (total > 0) & jnp.isfinite(total) & jnp.isfinite(score)
+    connection = jnp.sum(squared * q) / jnp.where(valid, total, 1.0)
+    curvature = hessian + connection * score
+    # Fall back to the natural gradient if Newton would not descend.
+    curvature = jnp.where(jnp.isfinite(curvature) & (curvature > 0), curvature, 0.5 * total)
+    direction = -jnp.where(valid, score, 0.0) / jnp.where(valid, curvature, 1.0)
+    return direction, jnp.where(valid, connection, 0.0)
+
+
+def retract(alpha: Array, change: Array, connection: Array) -> Array:
+    """Map an alpha tangent step back to the bounded dispersion interval."""
+    # Since connection <= 1/alpha, any larger exponent already exceeds
+    # the upper bound. Cap before expm1 to keep rejected trials finite.
+    exponent = jnp.minimum(connection * change, math.log(ALPHA_MAX / ALPHA_MIN))
+    return jnp.clip(alpha + change * _exprel(exponent), ALPHA_MIN, ALPHA_MAX)

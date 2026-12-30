@@ -163,16 +163,25 @@ glmax registers a custom JVP rule based on the [Implicit Function
 Theorem](https://en.wikipedia.org/wiki/Implicit_function_theorem). It does not
 differentiate through every solver iteration.
 
-At the maximum likelihood estimate, the score is zero. Differentiating that
-condition gives
+At an interior maximum likelihood estimate, the score is zero. To estimate
+the coefficient tangent, glmax holds nuisance parameters fixed and uses
+the Fisher information $H = X^\top W X$ in the linear system
 
 $$
 H \, d\hat\beta
-  = -\partial_{\text{data}}(\nabla_\beta \ell) \cdot d(\text{data}),
+  = -\partial_{\text{data}}(\nabla_\beta \ell) \cdot d(\text{data}).
 $$
 
-where $H = X^\top W X$ is the Fisher information at the converged fit. glmax
-solves this linear system to get the coefficient tangent.
+For Negative Binomial fits, glmax differentiates the overdispersion score
+at the fitted means using the predictor tangent from the coefficient solve.
+This keeps the derivative independent of the last backtracking step.
+The tangent of $\alpha$ is zero at an active bound.
+
+!!! note "Fisher approximation"
+    The coefficient solve uses expected curvature and omits the cross
+    derivative between coefficients and overdispersion. With unequal
+    exposures, both coefficient and overdispersion sensitivities can
+    differ from finite differences of a refit.
 
 ### Data Sensitivities
 

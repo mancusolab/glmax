@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 
 from glmax import NegativeBinomial
+from glmax.family import _nb2
 
 
 @pytest.mark.parametrize(("dtype", "eta"), [(jnp.float32, 50.0), (jnp.float64, 360.0)])
@@ -129,3 +130,68 @@ def test_nb2_small_mean_residual_derivative_at_positive_count():
 
     # The gradient fits in float32, even though 10 / mu**2 overflows.
     assert_allclose(jax.grad(residual)(jnp.float32(-43.5)), -10 * math.exp(43.5), rtol=1e-6)
+
+
+@pytest.mark.parametrize("alpha", [1e-9, 0.3, 3.0])
+def test_nb2_dispersion_step_matches_log_coordinate_geometry(alpha):
+    family = NegativeBinomial()
+    y = jnp.array([0.0, 1.5, 10.0, 100.0])
+    mu = jnp.array([0.1, 1.0, 10.0, 100.0])
+    eta = jnp.log(mu)
+    X = jnp.ones((y.size, 1))
+    step = 0.1
+    score, hess = family.log_alpha_score_and_hessian(X, y, eta, jnp.log(alpha))
+    z = alpha * mu / (1 + alpha * mu)
+    c = jnp.sum(z**3) / jnp.sum(z**2)
+    curvature = hess - (1 - c) * score
+    curvature = jnp.where(curvature > 0, curvature, 0.5 * jnp.sum(z**2))
+    expected = alpha * (1 + jnp.expm1(-step * c * score / curvature) / c)
+    _, actual = family.update_nuisance(X, y, eta, 1.0, step, aux=alpha)
+    assert_allclose(actual, jnp.clip(expected, 1e-9, 1e9), rtol=1e-10)
+
+
+def test_nb2_dispersion_can_leave_poisson_boundary_in_one_step():
+    family = NegativeBinomial()
+    y = jnp.array([0.0, 1.0, 1.0, 10.0])
+    eta = jnp.full_like(y, jnp.log(3.0))
+    _, alpha = family.update_nuisance(jnp.ones((4, 1)), y, eta, 1.0, 1.0, aux=1e-9)
+    # At zero the NLL derivatives are -27 and 249. The connection
+    # contributes 3 * (-27), and the retraction has a finite limit.
+    expected = math.expm1(3 * 27 / (249 - 3 * 27)) / 3
+    assert_allclose(alpha, expected, rtol=1e-7)
+
+
+@pytest.mark.parametrize("use_x64", [True, False])
+def test_nb2_backtracking_is_bounded_and_nonincreasing(use_x64):
+    with jax.enable_x64(use_x64):
+        family = NegativeBinomial()
+        y = jnp.array([0.0, 0.5, 2.25, 100.0])
+        eta = jnp.array([-20.0, -2.0, 2.0, 20.0])
+        X = jnp.ones((4, 1))
+
+        def update(alpha):
+            _, new = family.update_nuisance(X, y, eta, 1.0, 1.0, aux=alpha)
+            before = family.negloglikelihood(y, eta, aux=alpha).sum()
+            after = family.negloglikelihood(y, eta, aux=new).sum()
+            return new, before, after
+
+        alphas = jnp.array([1e-9, 1e-4, 0.2, 10.0, 1e9])
+        new, before, after = jax.jit(jax.vmap(update))(alphas)
+        assert jnp.all((new >= 1e-9) & (new <= 1e9))
+        assert jnp.all(after <= before * (1 + 16 * jnp.finfo(before.dtype).eps))
+
+
+def test_nb2_metric_fallback_and_zero_step_derivatives():
+    # With mu=2 and alpha=0.5, both q values are 1 and the metric is 1.
+    log_mu = jnp.log(jnp.full(2, 2.0))
+    direction, connection = _nb2.riemannian_direction(log_mu, 0.5, 2.0, -3.0)
+    assert_allclose(direction, -2.0)
+    assert_allclose(connection, 1.0)
+    empty = _nb2.riemannian_direction(jnp.full(2, -jnp.inf), 0.5, 2.0, -3.0)
+    assert_allclose(empty, (0.0, 0.0))
+
+    def candidate(change):
+        return _nb2.retract(jnp.array(0.5), change, connection)
+
+    assert_allclose(jax.grad(candidate)(0.0), 1.0)
+    assert_allclose(jax.grad(jax.grad(candidate))(0.0), connection)

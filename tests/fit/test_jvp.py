@@ -118,9 +118,10 @@ def test_fit_grad_gaussian_matches_analytical():
 
 
 @pytest.mark.parametrize("fitter", [glmax.IRLSFitter(), glmax.NewtonFitter()])
-def test_negative_binomial_alpha_sensitivity_at_optimum(fitter):
+@pytest.mark.parametrize("counts", [[0.0, 1.0, 1.0, 10.0], [0.0, 0.0, 1.0, 10.0]])
+def test_negative_binomial_alpha_sensitivity_at_optimum(fitter, counts):
     X = jnp.ones((4, 1))
-    y = jnp.array([0.0, 1.0, 1.0, 10.0])
+    y = jnp.array(counts)
 
     def alpha(counts):
         return glmax.fit(glmax.NegativeBinomial(), X, counts, fitter=fitter).params.aux
@@ -146,15 +147,18 @@ def test_nb2_small_mean_residual_gradient():
     with jax.enable_x64(False):
         X = jnp.ones((2, 1))
         offset = jnp.array([-50.0, 0.0])
-        init = glmax.Params(jnp.zeros(1), jnp.array(1.0), jnp.array(1e-9))
+        # Start at the Poisson solution with a strictly positive NLL
+        # derivative in alpha, so the small mean stays at the boundary fit.
+        counts = jnp.array([1.0, 2.0])
+        init = glmax.Params(jnp.log(counts.sum())[None], jnp.array(1.0), jnp.array(1e-9))
 
         def residual(y):
             fitted = glmax.fit(glmax.NegativeBinomial(), X, y, offset=offset, init=init)
             return fitted.score_residual[0]
 
         # In the Poisson limit the first mean is sum(y) / (1 + exp(50)).
-        expected = (1 + jnp.exp(50.0)) * jnp.array([0.25, -0.25])
-        assert jnp.allclose(jax.grad(residual)(jnp.ones(2)), expected, rtol=1e-5)
+        expected = (1 + jnp.exp(50.0)) * jnp.array([2.0, -1.0]) / 9
+        assert jnp.allclose(jax.grad(residual)(counts), expected, rtol=1e-5)
 
 
 def test_nb2_weight_sensitivity_includes_fitted_alpha():
@@ -168,3 +172,14 @@ def test_nb2_weight_sensitivity_includes_fitted_alpha():
     h = 1e-3
     expected = (weight(y.at[-1].add(h)) - weight(y.at[-1].add(-h))) / (2 * h)
     assert jnp.allclose(jax.grad(weight)(y)[-1], expected, rtol=1e-3)
+
+
+def test_nb2_alpha_sensitivity_at_active_lower_bound():
+    X = jnp.ones((4, 1))
+
+    def alpha(counts):
+        return glmax.fit(glmax.NegativeBinomial(), X, counts).params.aux
+
+    value, gradient = jax.value_and_grad(alpha)(jnp.array([1.0, 2.0, 2.0, 3.0]))
+    assert value == 1e-9
+    assert jnp.array_equal(gradient, jnp.zeros(4))

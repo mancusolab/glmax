@@ -18,7 +18,9 @@ $\mu$, and how [`glmax.Params`](fit/index.md#glmax.Params) fields are interprete
   accept a starting dispersion. Poisson, Binomial, and Negative Binomial
   keep it fixed at `1.0` even when a warm start supplies another value.
 - `aux` carries optional family-specific state. Negative Binomial uses it
-  for overdispersion $\alpha$, which starts at `0.1` if omitted.
+  for overdispersion $\alpha$. A log-link fit with `init=None` uses
+  [Poisson starting values](fit/strategies.md#negative-binomial-starting-values).
+  A warm start without `aux` uses `0.1`.
 
 `fitted.mu` and `glmax.predict(...)` use `family.response_mean(...)` to
 return the mean on the scale of `y`. For [grouped Binomial responses](#glmax.Binomial),
@@ -33,7 +35,7 @@ success probability per trial.
 inference, diagnostics, and prediction rely on. Concrete families implement
 this contract.
 
-Both fitters use `family.init_nuisance()` for default starting values.
+`family.init_nuisance()` supplies the default dispersion and auxiliary values.
 For a warm start, `family.init_nuisance_from(disp, aux)` applies the
 family's rules to the supplied values. Both methods return `(disp, aux)`.
 

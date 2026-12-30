@@ -11,7 +11,7 @@ from jax import Array
 from jaxtyping import ArrayLike
 
 from .._misc import default_floating_dtype, inexact_asarray
-from ..family import ExponentialDispersionFamily
+from ..family import _nb2, ExponentialDispersionFamily, NegativeBinomial
 from .irls import IRLSFitter
 from .types import _PreparedStart, AbstractFitter, FittedGLM, Params
 
@@ -82,11 +82,25 @@ def _fit_core_jvp(
     deta = X @ dbeta + dX @ beta + doffset
     _, dmu = jax.jvp(lambda eta_: family.response_mean(eta_, disp, aux), (fitted.eta,), (deta,))
 
-    # Nuisance parameter tangents via JVP through update_nuisance.
-    def nuisance_fn(X_, y_, eta_):
-        return family.update_nuisance(X_, y_, eta_, disp, step_size=1.0, aux=aux)
+    if isinstance(family, NegativeBinomial) and aux is not None:
+        # Differentiate the fitted alpha score. Differentiating a halved
+        # optimization step would also halve the estimated sensitivity.
+        def nll(alpha, counts, predictor):
+            return jnp.sum(family.negloglikelihood(counts, predictor, aux=alpha))
 
-    _, (ddisp, daux) = jax.jvp(nuisance_fn, (X, y, fitted.eta), (dX, dy, deta))
+        alpha_score = jax.grad(nll)
+        curvature, score_y, score_eta = jax.grad(alpha_score, argnums=(0, 1, 2))(aux, y, fitted.eta)
+        interior = (aux > _nb2.ALPHA_MIN) & (aux < _nb2.ALPHA_MAX)
+        # A strictly active bound fixes alpha under small perturbations.
+        partial = score_y @ dy + score_eta @ deta
+        daux = -jnp.where(interior, partial, 0.0) / jnp.where(interior, curvature, 1.0)
+        ddisp = jnp.zeros_like(disp)
+    else:
+
+        def nuisance_fn(X_, y_, eta_):
+            return family.update_nuisance(X_, y_, eta_, disp, step_size=1.0, aux=aux)
+
+        _, (ddisp, daux) = jax.jvp(nuisance_fn, (X, y, fitted.eta), (dX, dy, deta))
 
     # Working weights depend on the fitted nuisance parameters as well as eta.
     _, (dscore_res, dglm_wt) = jax.jvp(
