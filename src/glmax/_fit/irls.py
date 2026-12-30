@@ -73,11 +73,6 @@ def _irls(
                 lambda: jnp.allclose(beta_new, beta, rtol=tol),
             )
             params_stable = fit_stable & jnp.isclose(aux_new, aux, rtol=tol, atol=0)
-            params_stable = lax.cond(
-                params_stable & (jnp.abs(diff) <= tol),
-                lambda: family._joint_stationary(X, y, eta_new, aux_new, tol),
-                lambda: params_stable,
-            )
         return objective_new, diff, num_iter + 1, beta_new, eta_new, disp_new, aux_new, params_stable
 
     def cond_fun(val: tuple):
@@ -144,8 +139,7 @@ class IRLSFitter(AbstractFitter, strict=True):
         - `step_size`: IRLS update step-size multiplier. Defaults to `1.0`.
         - `tol`: tolerance on absolute objective change. For joint estimation,
           also check relative changes in the auxiliary parameter and coefficients
-          (the linear predictor on the first step). Negative Binomial also
-          checks scaled gradients per observation. Defaults to `1e-3`.
+          (the linear predictor on the first step). Defaults to `1e-3`.
         - `max_iter`: maximum number of IRLS iterations. Defaults to `1000`.
           Zero returns the supplied coefficients or zeros with `converged=False`.
         """

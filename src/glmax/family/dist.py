@@ -288,10 +288,6 @@ class ExponentialDispersionFamily(eqx.Module):
         del X, y, eta, step_size
         return disp, aux
 
-    def _joint_stationary(self, X: Array, y: Array, eta: Array, aux: Array, tol: float) -> Array:
-        """Apply any additional stationarity check for jointly fitted parameters."""
-        return jnp.array(True)
-
     def init_nuisance(self) -> tuple[Array, Array | None]:
         r"""Return the default nuisance parameters for a fit.
 
@@ -1033,28 +1029,6 @@ class NegativeBinomial(ExponentialDispersionFamily):
         _alpha_hess = jax.hessian(_ll)
 
         return _alpha_score(log_alpha), _alpha_hess(log_alpha)
-
-    def _joint_stationary(self, X: Array, y: Array, eta: Array, aux: Array, tol: float) -> Array:
-        """Check the accepted fit for feasible coefficient and dispersion descent."""
-
-        def objective(predictor, alpha):
-            return jnp.sum(self.negloglikelihood(y, predictor, aux=alpha))
-
-        eta_grad, gradient = jax.grad(objective, argnums=(0, 1))(eta, aux)
-        score = X.T @ eta_grad
-        # Scale each column so changing its units leaves the test unchanged.
-        rms = jnp.sqrt(jnp.mean(X**2, axis=0))
-        beta_error = jnp.abs(score) / jnp.where(rms > 0, rms, 1.0)
-
-        # The log-alpha gradient vanishes near zero even far from an optimum.
-        # At a bound, ignore only gradients pointing downhill out of bounds.
-        projected = jnp.where(aux <= _nb2.ALPHA_MIN, jnp.minimum(gradient, 0.0), gradient)
-        projected = jnp.where(aux >= _nb2.ALPHA_MAX, jnp.maximum(projected, 0.0), projected)
-        # At large alpha the raw derivative can be tiny even when a relative
-        # change would improve the fit. Check both alpha and log-alpha scales.
-        alpha_error = jnp.abs(projected) * jnp.maximum(1.0, aux)
-        limit = y.size * tol
-        return jnp.all(beta_error <= limit) & jnp.isfinite(gradient) & (alpha_error <= limit)
 
     def update_nuisance(
         self,

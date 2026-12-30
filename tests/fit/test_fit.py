@@ -898,33 +898,6 @@ def test_irls_joint_warm_start_converges_in_one_step_at_optimum():
     assert warm.converged
 
 
-@pytest.mark.parametrize(("counts", "converged"), [([0, 1, 1, 2], True), ([0, 0, 0, 4], False)])
-def test_nb2_stationarity_at_alpha_floor(counts, converged):
-    # Both means are optimal. A vanishing step masks the feasible descent
-    # direction in alpha for the overdispersed sample.
-    init = Params(jnp.zeros(1), jnp.array(1.0), jnp.array(1e-9))
-    fitter = IRLSFitter(step_size=1e-30, max_iter=2)
-    result = glmax.fit(NegativeBinomial(), jnp.ones((4, 1)), jnp.array(counts), init=init, fitter=fitter)
-    assert bool(result.converged) == converged
-
-
-@pytest.mark.parametrize("fitter", [IRLSFitter, glmax.NewtonFitter])
-def test_nb2_stalled_coefficients_are_not_stationary(fitter):
-    # The dispersion is at its constrained optimum but the mean should be 1.
-    init = Params(jnp.array([jnp.log(1.5)]), jnp.array(1.0), jnp.array(1e-9))
-    result = glmax.fit(
-        NegativeBinomial(), jnp.ones((4, 1)), jnp.ones(4), init=init, fitter=fitter(step_size=1e-30, max_iter=2)
-    )
-    assert not result.converged
-
-
-def test_nb2_stalled_at_alpha_ceiling():
-    init = Params(jnp.zeros(1), jnp.array(1.0), jnp.array(1e9))
-    fitter = IRLSFitter(step_size=1e-30, max_iter=2)
-    result = glmax.fit(NegativeBinomial(), jnp.ones((4, 1)), jnp.ones(4), init=init, fitter=fitter)
-    assert not result.converged
-
-
 @pytest.mark.parametrize("fitter", [IRLSFitter(max_iter=1), glmax.NewtonFitter(max_iter=1)])
 @pytest.mark.parametrize("count", [1.0, 4.0])
 def test_nb2_underflowing_mean_does_not_erase_score(fitter, count):
