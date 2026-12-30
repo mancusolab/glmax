@@ -88,19 +88,12 @@ def _fit_core_jvp(
 
     _, (ddisp, daux) = jax.jvp(nuisance_fn, (X, y, fitted.eta), (dX, dy, deta))
 
-    # GLM working weight tangent.
-    def glm_wt_fn(eta_):
-        _, _, w = family.calc_weight(eta_, disp, aux)
-        return w
-
-    _, dglm_wt = jax.jvp(glm_wt_fn, (fitted.eta,), (deta,))
-
-    # Score residual tangent: d[(y - μ) g'(μ)] with family-specific response scale.
-    def score_res_fn(y_, eta_):
-        mu_, g_deriv_, _ = family.calc_weight(eta_, disp, aux)
-        return (y_ - mu_) * g_deriv_
-
-    _, dscore_res = jax.jvp(score_res_fn, (y, fitted.eta), (dy, deta))
+    # Working weights depend on the fitted nuisance parameters as well as eta.
+    _, (dscore_res, dglm_wt) = jax.jvp(
+        family._working_residual_and_weight,
+        (y, fitted.eta, disp, aux),
+        (dy, deta, ddisp, daux),
+    )
 
     # Objective tangent at converged beta.
     def objective_fn(X_, y_, offset_):

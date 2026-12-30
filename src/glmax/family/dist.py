@@ -10,9 +10,10 @@ import jax.random as rdm
 import jax.scipy.stats as jaxstats
 
 from equinox import AbstractVar
-from jax.scipy.special import betainc, gammaln, xlogy
+from jax.scipy.special import betainc, xlogy
 from jaxtyping import Array, Scalar
 
+from . import _nb2
 from .links import (
     AbstractLink,
     CauchitLink,
@@ -215,6 +216,13 @@ class ExponentialDispersionFamily(eqx.Module):
         g_deriv = self.glink.deriv(mu)
         w = 1.0 / (v * g_deriv**2)
         return mu, g_deriv, w
+
+    def _working_residual_and_weight(
+        self, y: Array, eta: Array, disp: Scalar, aux: Scalar | None
+    ) -> tuple[Array, Array]:
+        """Return the working residual (y - mu) g'(mu) and its Fisher weight."""
+        mu, derivative, weight = self.calc_weight(eta, disp, aux)
+        return (y - mu) * derivative, weight
 
     def response_mean(
         self,
@@ -850,6 +858,60 @@ class NegativeBinomial(ExponentialDispersionFamily):
         """
         self.glink = glink
 
+    def calc_weight(self, eta: Array, disp: Scalar = 0.0, aux: Scalar | None = None) -> tuple[Array, Array, Array]:
+        r"""Compute NB2 working weights without squaring large log-link means.
+
+        **Arguments:**
+
+        - `eta`: linear predictor, shape `(n,)`.
+        - `disp`: legacy alpha value if `aux` is omitted.
+        - `aux`: overdispersion $\alpha$.
+
+        **Returns:**
+
+        The mean, link derivative, and working weight for each observation.
+        """
+        if not isinstance(self.glink, LogLink):
+            return super().calc_weight(eta, disp, aux)
+
+        # With the log link, mu = exp(eta) and 1 / mu = exp(-eta).
+        alpha = _resolve_aux(disp, aux)
+        mu = self.glink.inverse(eta)
+        tiny = jnp.finfo(mu.dtype).tiny
+        mu = jnp.maximum(mu, tiny)
+        # Mask before exp so the unused branch cannot overflow under AD.
+        # At alpha=0 preserve any representable mean without reciprocating twice.
+        small = (eta <= 0) | ((alpha == 0) & jnp.isfinite(mu))
+        # Match the floor in the link derivative so w * g'(mu) stays near one.
+        small_mu = jnp.maximum(jnp.exp(jnp.where(small, eta, 0.0)), tiny)
+        large_inverse_mu = jnp.exp(jnp.where(small, 0.0, -eta))
+        weight = jnp.where(small, small_mu / (1 + alpha * small_mu), 1 / (large_inverse_mu + alpha))
+        return mu, 1 / mu, weight
+
+    def _working_residual_and_weight(
+        self, y: Array, eta: Array, disp: Scalar, aux: Scalar | None
+    ) -> tuple[Array, Array]:
+        if not isinstance(self.glink, LogLink):
+            return super()._working_residual_and_weight(y, eta, disp, aux)
+
+        mu, _, weight = self.calc_weight(eta, disp, aux)
+        # Keep the unweighted residual representable even when exp(eta)
+        # underflows. Raise the weight with the mean to preserve the score.
+        tiny = jnp.finfo(mu.dtype).tiny
+        floor = tiny * jnp.maximum(y, 1.0)
+        clipped = mu <= floor
+        weight = jnp.where(clipped, floor, weight)
+
+        # Subtract first near a fit. Below half a count cancellation is
+        # harmless, but differentiating the quotient can overflow as y / mu**2.
+        # At the other extreme avoid squaring a large mean during AD.
+        moderate = (mu >= 0.5) & (mu <= 1 / jnp.sqrt(tiny))
+        safe_mu = jnp.exp(jnp.where(moderate, eta, 0.0))
+        inverse = jnp.exp(jnp.where(moderate | clipped, 0.0, -eta))
+        residual = jnp.where(moderate, (y - safe_mu) / safe_mu, y * inverse - 1)
+        # At the floor, y / (tiny * max(y, 1)) simplifies before division.
+        return jnp.where(clipped, jnp.minimum(y, 1.0) / tiny - 1, residual), weight
+
     def negloglikelihood(
         self,
         y: Array,
@@ -859,34 +921,26 @@ class NegativeBinomial(ExponentialDispersionFamily):
     ) -> Array:
         r"""Negative-binomial negative log-likelihood contributions.
 
-        Compute log probabilities with shape $r = 1/\alpha$ and mean
-        $\mu = g^{-1}(\eta)$. The log link allows direct use of $\eta$
-        as $\log\mu$ even when $\exp(\eta)$ would overflow.
+        The likelihood has a differentiable Poisson limit at $\alpha=0$.
+        The log link uses $\eta$ directly even when $\exp(\eta)$ would overflow.
 
         **Arguments:**
 
         - `y`: count responses, shape `(n,)`.
         - `eta`: linear predictor, shape `(n,)`.
         - `disp`: fixed at `1.0` in fits. Used as the legacy alpha value if `aux` is omitted.
-        - `aux`: overdispersion $\alpha > 0$, scalar.
+        - `aux`: overdispersion $\alpha \geq 0$, scalar.
 
         **Returns:**
 
         Negative log-likelihood contributions, shape `(n,)`.
         """
         alpha = _resolve_aux(disp, aux)
-        log_r = -jnp.log(alpha)
-        r = jnp.exp(log_r)
         if isinstance(self.glink, LogLink):
-            log_mu = jnp.maximum(eta, jnp.log(self._bounds[0]))
+            log_mu = eta
         else:
             log_mu = jnp.log(jnp.clip(self.glink.inverse(eta), *self._bounds))
-        log_mu_plus_r = jnp.logaddexp(log_mu, log_r)
-        log_p = log_mu - log_mu_plus_r
-        log1m_p = log_r - log_mu_plus_r
-        term1 = gammaln(y + r) - gammaln(y + 1) - gammaln(r)
-        term2 = r * log1m_p + y * log_p
-        return -(term1 + term2)
+        return _nb2.negloglikelihood(y, log_mu, alpha)
 
     def variance(self, mu: Array, disp: Scalar = 1.0, aux: Scalar | None = None) -> Array:
         alpha = _resolve_aux(disp, aux)
@@ -1006,7 +1060,7 @@ class NegativeBinomial(ExponentialDispersionFamily):
 
         `(1.0, new_alpha)`.
         """
-        alpha = _resolve_aux(disp, aux)
+        alpha = jnp.clip(_resolve_aux(disp, aux), _nb2.ALPHA_MIN, _nb2.ALPHA_MAX)
         log_alpha = jnp.log(alpha)
         score, hess = self.log_alpha_score_and_hessian(X, y, eta, log_alpha)
         # Nonpositive curvature can send Newton uphill. In that case subtract
@@ -1020,7 +1074,8 @@ class NegativeBinomial(ExponentialDispersionFamily):
 
         def trial(halvings):
             change = step_size * direction * 0.5**halvings
-            return jnp.exp(jnp.clip(log_alpha - change, jnp.log(1e-9), jnp.log(1e9)))
+            # Clip in alpha space so a boundary solution lands exactly on the bound.
+            return jnp.clip(alpha * jnp.exp(-change), _nb2.ALPHA_MIN, _nb2.ALPHA_MAX)
 
         def acceptable(candidate):
             objective = jnp.sum(self.negloglikelihood(y, eta, aux=candidate))

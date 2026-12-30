@@ -50,9 +50,9 @@ def _irls(
 
     def body_fun(val: tuple[Array, ...]):
         objective, _, num_iter, beta, eta, disp, aux, _ = val
-        mu, g_deriv, weight = family.calc_weight(eta, disp, aux)
+        residual, weight = family._working_residual_and_weight(y, eta, disp, aux)
         # The weighted solve targets X @ beta, so remove the known offset from eta.
-        z = (eta - offset) + step_size * g_deriv * (y - mu)
+        z = (eta - offset) + step_size * residual
 
         # Scale rows directly to avoid materializing a diagonal weight matrix.
         sqrt_w = jnp.sqrt(weight)
@@ -205,8 +205,7 @@ class IRLSFitter(AbstractFitter, strict=True):
         eta = X @ beta + offset
         if self.max_iter == 0:
             objective = jnp.sum(family.negloglikelihood(y, eta, disp, aux))
-        mu_fit, link_deriv, weight = family.calc_weight(eta, disp, aux)
-        score_residual = (y - mu_fit) * link_deriv
+        score_residual, weight = family._working_residual_and_weight(y, eta, disp, aux)
         mu = family.response_mean(eta, disp, aux)
         beta = jnp.ravel(beta)
 

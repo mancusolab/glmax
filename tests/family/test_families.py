@@ -574,8 +574,8 @@ class TestTransformSafety:
         v = jax.jit(g.variance)(mu, 2.0)
         assert jnp.allclose(v, 2.0 * jnp.ones(4)), f"disp=2.0 expected 2.0, got {v}"
 
-    def test_jit_nb_negloglikelihood_logaddexp_path(self):
-        """NegativeBinomial.negloglikelihood must JIT-trace (logaddexp path)."""
+    def test_jit_nb_negloglikelihood(self):
+        """NegativeBinomial.negloglikelihood must JIT-trace."""
         nb = NegativeBinomial()
         y = jnp.array([3.0, 5.0, 1.0])
         eta = jnp.array([1.0, 1.5, 0.5])
