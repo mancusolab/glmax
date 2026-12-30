@@ -40,14 +40,19 @@ def _resolve_aux(disp: Scalar, aux: Scalar | None) -> Scalar:
 
 
 class ExponentialDispersionFamily(eqx.Module):
-    r"""Abstract base for one-parameter exponential dispersion family distributions.
+    r"""Base class for generalized linear model response distributions.
 
-    A GLM models the conditional mean $\mu = \mathrm{E}(Y \mid X)$ via a link
-    function $g$ such that $g(\mu) = \eta = X \beta + \mathrm{offset}$.
+    The linear predictor is $\eta = X\beta + \mathrm{offset}$. For most
+    families, the link $g$ relates $\eta$ to the conditional mean
+    $\mu = \mathbb{E}[Y \mid X]$ through $\eta = g(\mu)$. For grouped
+    Binomial data the link acts on the success probability.
+    `response_mean(eta, disp, aux)` always returns $\mu$ on the scale of `y`.
 
-    Subclasses implement the family-specific density, variance function, and split
-    `(disp, aux)` handling, where `disp` stores the dispersion parameter $\phi$ and
-    `aux` stores optional family-specific state $a$.
+    In an exponential dispersion model (EDM), the conditional variance is
+    $\operatorname{Var}(Y \mid X) = \phi V(\mu)$, where $V$ is the unit
+    variance function. `disp` stores the dispersion $\phi$. `aux` stores
+    an optional family parameter, such as the Negative Binomial
+    overdispersion $\alpha$.
     """
 
     glink: AbstractVar[AbstractLink]
@@ -92,11 +97,10 @@ class ExponentialDispersionFamily(eqx.Module):
 
     @abstractmethod
     def variance(self, mu: Array, disp: Scalar = 0.0, aux: Scalar | None = None) -> Array:
-        r"""Variance function $V(\mu)$.
+        r"""Return the conditional variance $\phi V(\mu)$ on the response scale.
 
-        This returns the family-specific variance expression evaluated at
-        the mean response $\mu$. The dispersion scalar $\phi$ is passed via
-        `disp` when the family uses it.
+        This includes the dispersion `disp`. For grouped Binomial data,
+        `mu` is the expected number of successes.
 
         **Arguments:**
 
@@ -169,9 +173,8 @@ class ExponentialDispersionFamily(eqx.Module):
     ) -> Array:
         r"""Draw samples from the family's distribution.
 
-        Sampling uses the parameterization implied by the link-transformed
-        mean $\mu = g^{-1}(\eta)$ together with the family's dispersion
-        scalar $\phi$ and auxiliary state $a$ when present.
+        Each draw uses the distribution specified by the linear predictor
+        and the family's nuisance parameters.
 
         **Arguments:**
 
@@ -191,13 +194,12 @@ class ExponentialDispersionFamily(eqx.Module):
         disp: Scalar = 0.0,
         aux: Scalar | None = None,
     ) -> tuple[Array, Array, Array]:
-        r"""Compute IRLS weights.
+        r"""Compute the mean, link derivative, and IRLS working weight.
 
-        Clips $\mu$ to `_bounds` and variance to `(tiny, inf)` before
-        computing the working weights. This returns $(\mu, g'(\mu), w)$ where
-        $w = 1 / \left(V(\mu) [g'(\mu)]^2\right)$. Here $\mu$ is the mean
-        response, $V(\mu)$ is the family variance function, and $g$ is the
-        link function.
+        For a link acting on the response mean, the working weight is
+        $w = 1 / (\phi V(\mu) [g'(\mu)]^2)$. The default implementation
+        clips the inverse-link value to the family's bounds and floors
+        the variance before division.
 
         **Arguments:**
 
@@ -207,9 +209,9 @@ class ExponentialDispersionFamily(eqx.Module):
 
         **Returns:**
 
-        Tuple `(mu, g_deriv, weight)` each of shape `(n,)`, where
-        `g_deriv` is the per-sample link derivative $g'(\mu_i)$ and
-        `weight` is the per-sample GLM working weight $w_i = 1 / (V(\mu_i) [g'(\mu_i)]^2)$.
+        Tuple `(mu, g_deriv, weight)` of arrays with shape `(n,)`.
+        For grouped Binomial data, the link acts on $p = \mu/N$, so the
+        derivative with respect to the expected count is $g'(p)/N$.
         """
         mu = jnp.clip(self.glink.inverse(eta), *self._bounds)
         v = jnp.clip(self.variance(mu, disp, aux=aux), min=jnp.finfo(float).tiny)
@@ -322,16 +324,17 @@ class ExponentialDispersionFamily(eqx.Module):
 
 
 class Gaussian(ExponentialDispersionFamily):
-    r"""Gaussian (normal) exponential family with density
+    r"""Gaussian model for real-valued responses with constant variance.
 
     $$f(y \mid \mu, \phi) = \frac{1}{\sqrt{2\pi\phi}}
-    \exp\!\left(-\frac{(y - \mu)^2}{2\phi}\right)$$
+    \exp\!\left(-\frac{(y-\mu)^2}{2\phi}\right), \quad y \in \mathbb{R}$$
 
-    The mean is $\mu \in \mathbb{R}$, the dispersion is $\phi = \sigma^2 > 0$,
-    and the variance function is $V(\mu) = 1$, so $\mathrm{Var}(Y \mid \mu) = \phi$.
+    The default identity link gives $\eta = \mu$ for $\mu \in \mathbb{R}$.
+    The conditional variance is $\operatorname{Var}(Y \mid X) = \phi = \sigma^2 > 0$.
 
-    The canonical link is the identity $g(\mu) = \mu$. Gaussian stores
-    dispersion in `disp` and ignores `aux`.
+    Gaussian stores dispersion in `disp` and ignores `aux`. Fitting estimates
+    $\phi$ by dividing the residual sum of squares by the residual degrees of
+    freedom, with a minimum divisor of one.
     """
 
     glink: AbstractLink = IdentityLink()
@@ -344,7 +347,8 @@ class Gaussian(ExponentialDispersionFamily):
 
         **Arguments:**
 
-        - `glink`: link function (default: `IdentityLink()`).
+        - `glink`: link function. Defaults to `IdentityLink()`. Other supported
+          links are `LogLink` and `PowerLink`.
         """
         self.glink = glink
 
@@ -364,10 +368,7 @@ class Gaussian(ExponentialDispersionFamily):
 
         - `y`: observed responses, shape `(n,)`.
         - `eta`: linear predictor, shape `(n,)`.
-        - `disp`: variance $\phi = \sigma^2$, scalar. When `disp <= 0` (for
-          example the
-          IRLS sentinel `0.0` before dispersion estimation is wired in),
-          falls back to `1.0` so the contributions remain finite and comparable.
+        - `disp`: variance $\phi = \sigma^2$. Nonpositive values fall back to `1.0`.
         - `aux`: ignored.
 
         **Returns:**
@@ -382,12 +383,7 @@ class Gaussian(ExponentialDispersionFamily):
     def variance(self, mu: Array, disp: Scalar = 1.0, aux: Scalar | None = None) -> Array:
         r"""Gaussian variance term $\phi V(\mu) = \phi$.
 
-        When `disp <= 0` (e.g. the IRLS sentinel `0.0` on the first step
-        before dispersion estimation is available), falls back to `1.0` so
-        the first-step weight is unit weight and the WLS step is equivalent
-        to OLS (uniform weights, correct for identity-link Gaussian). For the
-        Gaussian family the unit variance function is $V(\mu) = 1$, so the
-        full variance is $\phi V(\mu) = \phi$.
+        Nonpositive values of `disp` fall back to `1.0`.
 
         **Arguments:**
 
@@ -412,10 +408,10 @@ class Gaussian(ExponentialDispersionFamily):
         step_size: Scalar = 1.0,
         aux: Scalar | None = None,
     ) -> tuple[Array, Array | None]:
-        r"""Compute RSS/df and return as the updated `(disp, aux)` pair.
+        r"""Estimate Gaussian dispersion from the residual sum of squares.
 
-        This sets $\hat{\phi} = \mathrm{RSS} / (n - p)$, where
-        $\mathrm{RSS} = \sum_i (y_i - \mu_i)^2$.
+        For an $n \times p$ design matrix, the estimate is
+        $\hat{\phi} = \sum_i (y_i - \mu_i)^2 / \max(n-p, 1)$.
 
         **Arguments:**
 
@@ -428,9 +424,7 @@ class Gaussian(ExponentialDispersionFamily):
 
         **Returns:**
 
-        `(\hat{\phi}, None)` where $\hat{\phi} = \mathrm{RSS} / (n - p)$.
-        When $n \le p$ (saturated or over-parameterised design), the denominator
-        is clamped to 1 to keep the result finite and non-negative.
+        `(phi_hat, None)`.
         """
         del disp, step_size, aux
         mu = self.glink.inverse(eta)
@@ -518,20 +512,23 @@ class Gaussian(ExponentialDispersionFamily):
 
 
 class Binomial(ExponentialDispersionFamily):
-    r"""Binomial exponential family for Bernoulli or grouped count responses.
+    r"""Binomial model for the number of successes in $N$ trials per observation.
 
-    $$P(Y = y \mid p) = \binom{N}{y} p^y (1 - p)^{N - y},
+    $$\Pr(Y = y \mid p, N) = \binom{N}{y}p^y(1-p)^{N-y},
     \quad y \in \{0, 1, \ldots, N\}$$
 
-    The inverse link gives the success probability
-    $p = g^{-1}(\eta) \in (0, 1)$. The response-scale mean returned by
-    `fit(...).mu` and `predict(...)` is $\mu = Np$, matching the count scale
-    of `y`. The response variance is $N p(1 - p)$ with fixed dispersion
-    $\phi = 1$. When `n_trials=1` this reduces to the Bernoulli model, and
-    the probability scale and response scale coincide.
+    The inverse link gives the success probability $p = g^{-1}(\eta)$.
+    The default logit link gives $\eta = \log[p/(1-p)]$ for $0 < p < 1$.
+    The conditional mean is $\mu = Np$ and the conditional variance is
+    $\operatorname{Var}(Y \mid X) = Np(1-p)$.
 
-    The canonical link is the logit $g(p) = \log(p / (1 - p))$.
-    Binomial fixes `disp = 1.0` and ignores `aux`.
+    Binomial fixes `disp = 1.0` and ignores `aux`. The default `n_trials=1`
+    gives a Bernoulli model.
+
+    !!! note "Grouped responses use the count scale"
+        Pass success counts as `y`. With `n_trials=10` and $p=0.3$,
+        `fitted.mu` and `glmax.predict` return an expected count of $3$.
+        Divide by `n_trials` to recover the fitted probability.
     """
 
     glink: AbstractLink = LogitLink()
@@ -554,8 +551,10 @@ class Binomial(ExponentialDispersionFamily):
 
         **Arguments:**
 
-        - `glink`: link function (default: `LogitLink()`).
-        - `n_trials`: number of Binomial trials per observation (default: `1`).
+        - `glink`: link function. Defaults to `LogitLink()`. Other supported
+          links are `ProbitLink`, `CauchitLink`, `CLogLogLink`,
+          `LogLogLink`, `LogLink`, and `IdentityLink`.
+        - `n_trials`: number of trials per observation. Defaults to `1`.
         """
         self.glink = glink
         self.n_trials = n_trials
@@ -616,6 +615,18 @@ class Binomial(ExponentialDispersionFamily):
         return -jaxstats.binom.logpmf(y, self.n_trials, self.glink.inverse(eta))
 
     def variance(self, mu: Array, disp: Scalar = 0.0, aux: Scalar | None = None) -> Array:
+        r"""Return the variance of the success count across $N$ trials.
+
+        **Arguments:**
+
+        - `mu`: expected success counts $Np$, shape `(n,)`.
+        - `disp`: ignored.
+        - `aux`: ignored.
+
+        **Returns:**
+
+        $\mu(1-\mu/N) = Np(1-p)$, shape `(n,)`.
+        """
         del disp, aux
         return mu * (1 - mu / self.n_trials)
 
@@ -701,16 +712,15 @@ class Binomial(ExponentialDispersionFamily):
 
 
 class Poisson(ExponentialDispersionFamily):
-    r"""Poisson exponential family for count responses with PMF
+    r"""Poisson model for nonnegative counts whose conditional variance equals the mean.
 
-    $$P(Y = y \mid \mu) = \frac{e^{-\mu} \mu^y}{y!},
+    $$\Pr(Y = y \mid \mu) = \frac{e^{-\mu}\mu^y}{y!},
     \quad y \in \{0, 1, 2, \ldots\}$$
 
-    The mean is $\mu > 0$ and the variance function is $V(\mu) = \mu$, so
-    $\mathrm{Var}(Y \mid \mu) = \mu$ with fixed dispersion $\phi = 1$.
+    The default log link gives $\eta = \log\mu$ for $\mu > 0$.
+    The conditional variance is $\operatorname{Var}(Y \mid X) = \mu$.
 
-    The canonical link is $g(\mu) = \log(\mu)$. Poisson fixes `disp = 1.0`
-    and ignores `aux`.
+    Poisson fixes `disp = 1.0` and ignores `aux`.
     """
 
     glink: AbstractLink = LogLink()
@@ -724,7 +734,8 @@ class Poisson(ExponentialDispersionFamily):
 
         **Arguments:**
 
-        - `glink`: link function (default: `LogLink()`).
+        - `glink`: link function. Defaults to `LogLink()`. Other supported
+          links are `IdentityLink` and `SqrtLink`.
         """
         self.glink = glink
 
@@ -754,6 +765,18 @@ class Poisson(ExponentialDispersionFamily):
         return -jaxstats.poisson.logpmf(y, self.glink.inverse(eta))
 
     def variance(self, mu: Array, disp: Scalar = 0.0, aux: Scalar | None = None) -> Array:
+        r"""Return the Poisson variance, which equals the mean.
+
+        **Arguments:**
+
+        - `mu`: expected counts, shape `(n,)`.
+        - `disp`: ignored.
+        - `aux`: ignored.
+
+        **Returns:**
+
+        $\mu$, shape `(n,)`.
+        """
         del disp, aux
         return mu
 
@@ -830,17 +853,24 @@ class Poisson(ExponentialDispersionFamily):
 
 
 class NegativeBinomial(ExponentialDispersionFamily):
-    r"""Negative-binomial (NB-2) exponential family for overdispersed counts with PMF
+    r"""Negative Binomial (NB2) model for overdispersed counts.
 
-    $$P(Y = y \mid \mu, \alpha) = \binom{y + r - 1}{y}
-    \left(\frac{r}{r + \mu}\right)^r \left(\frac{\mu}{r + \mu}\right)^y,
-    \quad r = 1/\alpha, \; y \in \{0, 1, 2, \ldots\}$$
+    $$\Pr(Y = y \mid \mu, \alpha) = \binom{y+r-1}{y}
+    \left(\frac{r}{r+\mu}\right)^r \left(\frac{\mu}{r+\mu}\right)^y,
+    \quad y \in \{0, 1, 2, \ldots\}$$
 
-    The mean is $\mu > 0$, the overdispersion is $\alpha > 0$, and the
-    variance function is $V(\mu) = \mu + \alpha\mu^2$ with fixed $\phi = 1$.
-    As $\alpha \to 0$ the distribution converges to Poisson.
+    The default log link gives $\eta = \log\mu$ for $\mu > 0$.
+    The conditional variance is $\operatorname{Var}(Y \mid X) = \mu + \alpha\mu^2$,
+    where $\alpha > 0$ is the overdispersion and $r = 1/\alpha$.
 
     Negative Binomial fixes `disp = 1.0` and stores overdispersion in `aux`.
+    Fitting estimates $\alpha$ alongside the coefficients, starting at `0.1`
+    unless a warm start supplies another value.
+
+    !!! note "Poisson limit"
+        At `aux=0`, `negloglikelihood` evaluates the Poisson limit, including
+        the first two derivatives with respect to $\alpha$. Fitting updates
+        $\alpha$ in log space and bounds each update to $[10^{-9}, 10^9]$.
     """
 
     glink: AbstractLink = LogLink()
@@ -854,12 +884,16 @@ class NegativeBinomial(ExponentialDispersionFamily):
 
         **Arguments:**
 
-        - `glink`: link function (default: `LogLink()`).
+        - `glink`: link function. Defaults to `LogLink()`. Other supported
+          links are `IdentityLink` and `PowerLink`.
         """
         self.glink = glink
 
     def calc_weight(self, eta: Array, disp: Scalar = 0.0, aux: Scalar | None = None) -> tuple[Array, Array, Array]:
         r"""Compute NB2 working weights without squaring large log-link means.
+
+        With the log link, $w = \mu/(1+\alpha\mu) = 1/(1/\mu+\alpha)$.
+        Using the reciprocal form for large means avoids squaring $\mu$.
 
         **Arguments:**
 
@@ -921,7 +955,8 @@ class NegativeBinomial(ExponentialDispersionFamily):
     ) -> Array:
         r"""Negative-binomial negative log-likelihood contributions.
 
-        The likelihood has a differentiable Poisson limit at $\alpha=0$.
+        At `aux=0`, the negative log-likelihood and its first two derivatives
+        with respect to $\alpha$ equal their limits as $\alpha \to 0^+$.
         The log link uses $\eta$ directly even when $\exp(\eta)$ would overflow.
 
         **Arguments:**
@@ -943,6 +978,18 @@ class NegativeBinomial(ExponentialDispersionFamily):
         return _nb2.negloglikelihood(y, log_mu, alpha)
 
     def variance(self, mu: Array, disp: Scalar = 1.0, aux: Scalar | None = None) -> Array:
+        r"""Return the NB2 variance at the supplied overdispersion.
+
+        **Arguments:**
+
+        - `mu`: expected counts, shape `(n,)`.
+        - `disp`: legacy alpha value if `aux` is omitted.
+        - `aux`: overdispersion $\alpha \geq 0$, scalar.
+
+        **Returns:**
+
+        $\mu + \alpha\mu^2$, shape `(n,)`.
+        """
         alpha = _resolve_aux(disp, aux)
         return mu + alpha * (mu**2)
 
@@ -1041,6 +1088,7 @@ class NegativeBinomial(ExponentialDispersionFamily):
     ) -> tuple[Array, Array]:
         r"""Update $\log\alpha$ with a safeguarded Newton step.
 
+        Clip the starting value and each trial to $\alpha \in [10^{-9}, 10^9]$.
         Use the downhill direction when curvature is nonpositive. Limit the
         change to one log unit before damping and halve the step until the
         negative log-likelihood is finite and does not increase beyond
@@ -1052,7 +1100,7 @@ class NegativeBinomial(ExponentialDispersionFamily):
         - `X`: design matrix, shape `(n, p)`.
         - `y`: observed counts, shape `(n,)`.
         - `eta`: linear predictor at current iteration, shape `(n,)`.
-        - `disp`: ignored; Negative Binomial fixes `disp = 1.0`.
+        - `disp`: fixed at `1.0` in fits. Used as the legacy alpha value if `aux` is omitted.
         - `step_size`: Newton step damping factor (default `0.1`).
         - `aux`: current overdispersion $\alpha > 0$.
 
@@ -1149,16 +1197,20 @@ class NegativeBinomial(ExponentialDispersionFamily):
 
 
 class Gamma(ExponentialDispersionFamily):
-    r"""Gamma exponential family with density
+    r"""Gamma model for positive continuous responses with a constant coefficient of variation.
 
-    $$f(y \mid \mu, \phi) = \frac{y^{1/\phi - 1} \exp(-y / (\mu\phi))}
-    {\Gamma(1/\phi)(\mu\phi)^{1/\phi}}$$
+    $$f(y \mid \mu, \phi) = \frac{y^{1/\phi - 1}\exp[-y/(\mu\phi)]}
+    {\Gamma(1/\phi)(\mu\phi)^{1/\phi}}, \quad y > 0$$
 
-    The mean is $\mu > 0$ and the variance is $\phi V(\mu)$ with
-    $V(\mu) = \mu^2$.
+    The default inverse link gives $\eta = 1/\mu$ for $\mu > 0$.
+    The conditional variance is $\operatorname{Var}(Y \mid X) = \phi\mu^2$.
 
-    The canonical link for Gamma is `InverseLink` ($g(\mu) = 1/\mu$).
-    Gamma uses `disp` as EDM dispersion and ignores `aux`.
+    Gamma uses `disp` as EDM dispersion and ignores `aux`. For
+    $\phi > 0$, the shape is $1/\phi$ and the scale is $\mu\phi$.
+
+    !!! note "Gamma dispersion stays at its starting value"
+        Fitting keeps `disp` at `1.0` by default. To use a known dispersion,
+        supply it in `init.disp` when calling `glmax.fit`.
     """
 
     glink: AbstractLink = InverseLink()
@@ -1171,7 +1223,8 @@ class Gamma(ExponentialDispersionFamily):
 
         **Arguments:**
 
-        - `glink`: link function (default: `InverseLink()`).
+        - `glink`: link function. Defaults to `InverseLink()`. Other supported
+          links are `IdentityLink` and `LogLink`.
         """
         self.glink = glink
 
@@ -1187,11 +1240,7 @@ class Gamma(ExponentialDispersionFamily):
         Uses `jax.scipy.stats.gamma.logpdf` with shape $k = 1/\phi$ and
         scale $\theta = \mu \phi$.
 
-        When `disp <= 0` (e.g. the IRLS sentinel `0.0` before dispersion
-        estimation is wired in), falls back to `1.0` so the contributions
-        remain finite. The Gamma shape-scale parameterization uses
-        $k = 1 / \phi$ and $\theta = \mu \phi$, where $\phi$ is the
-        dispersion scalar.
+        Nonpositive values of `disp` fall back to `1.0`.
 
         **Arguments:**
 
@@ -1214,11 +1263,7 @@ class Gamma(ExponentialDispersionFamily):
     def variance(self, mu: Array, disp: Scalar = 1.0, aux: Scalar | None = None) -> Array:
         r"""Gamma variance term $\phi V(\mu) = \phi \mu^2$.
 
-        When `disp <= 0` (e.g. the IRLS sentinel `0.0` on the first step
-        before dispersion estimation is available), falls back to `1.0` so
-        the first-step weights remain finite. The unit variance function is
-        $V(\mu) = \mu^2$, so the full variance is
-        $\phi V(\mu) = \phi \mu^2$.
+        Nonpositive values of `disp` fall back to `1.0`.
 
         **Arguments:**
 
@@ -1317,16 +1362,18 @@ class Gamma(ExponentialDispersionFamily):
 
 
 class InverseGaussian(ExponentialDispersionFamily):
-    r"""Inverse-Gaussian exponential family with density
+    r"""Inverse Gaussian model for positive continuous responses with cubic variance.
 
-    $$f(y \mid \mu, \phi) = \left(\frac{1}{2\pi\phi y^3}\right)^{1/2}
-    \exp\!\left(-\frac{(y - \mu)^2}{2\phi\mu^2 y}\right), \quad y > 0$$
+    $$f(y \mid \mu, \phi) = \frac{1}{\sqrt{2\pi\phi y^3}}
+    \exp\!\left(-\frac{(y-\mu)^2}{2\phi\mu^2 y}\right), \quad y > 0$$
 
-    The mean is $\mu > 0$ and the variance is $\phi V(\mu)$ with
-    $V(\mu) = \mu^3$.
+    The default inverse-square link gives $\eta = \mu^{-2}$ for $\mu > 0$.
+    The conditional variance is $\operatorname{Var}(Y \mid X) = \phi\mu^3$.
 
-    The canonical link is $g(\mu) = \mu^{-2}$, i.e. `PowerLink(-2.0)`.
     Inverse Gaussian uses `disp` as EDM dispersion and ignores `aux`.
+    The shape parameter is $\lambda = 1/\phi$ for $\phi > 0$. Fitting estimates
+    $\phi$ by dividing the Pearson chi-squared statistic by the residual
+    degrees of freedom, with a minimum divisor of one.
     """
 
     glink: AbstractLink = PowerLink(-2.0)
@@ -1335,11 +1382,12 @@ class InverseGaussian(ExponentialDispersionFamily):
     _bounds: ClassVar[tuple[float, float]] = (jnp.finfo(float).tiny, jnp.inf)
 
     def __init__(self, glink: AbstractLink = PowerLink(-2.0)) -> None:
-        r"""Construct an InverseGaussian family.
+        r"""Construct an Inverse Gaussian family.
 
         **Arguments:**
 
-        - `glink`: link function (default: `PowerLink(-2.0)`).
+        - `glink`: link function. Defaults to `PowerLink(-2.0)`. Other supported
+          links are `InverseLink`, `LogLink`, and `IdentityLink`.
         """
         self.glink = glink
 
@@ -1352,14 +1400,12 @@ class InverseGaussian(ExponentialDispersionFamily):
     ) -> Array:
         r"""Inverse-Gaussian negative log-likelihood contributions.
 
-        Per-observation NLL contributions including constants:
+        Each contribution includes the normalization term.
 
         $$\frac{1}{2}\log(2\pi\phi) + \frac{3}{2}\log y_i
         + \frac{(y_i - \mu_i)^2}{2\phi\mu_i^2 y_i}$$
 
-        When `disp <= 0` (e.g. the IRLS sentinel `0.0` before dispersion
-        estimation is wired in), falls back to `1.0` so the contributions
-        remain finite.
+        Nonpositive values of `disp` fall back to `1.0`.
 
         **Arguments:**
 
@@ -1382,10 +1428,7 @@ class InverseGaussian(ExponentialDispersionFamily):
     def variance(self, mu: Array, disp: Scalar = 1.0, aux: Scalar | None = None) -> Array:
         r"""Inverse-Gaussian variance term $\phi V(\mu) = \phi \mu^3$.
 
-        When `disp <= 0` (e.g. the IRLS sentinel `0.0` on the first step
-        before dispersion estimation is available), falls back to `1.0` so
-        the first-step weights remain finite. The unit variance function is
-        $V(\mu) = \mu^3$, so the full variance is $\phi V(\mu) = \phi \mu^3$.
+        Nonpositive values of `disp` fall back to `1.0`.
 
         **Arguments:**
 
@@ -1412,7 +1455,8 @@ class InverseGaussian(ExponentialDispersionFamily):
     ) -> tuple[Array, None]:
         r"""Estimate Inverse Gaussian dispersion from the Pearson chi-squared statistic.
 
-        $$\hat\phi = \frac{1}{n - p} \sum \frac{(y_i - \mu_i)^2}{\mu_i^3}$$
+        For an $n \times p$ design matrix, the estimate is
+        $$\hat{\phi} = \frac{1}{\max(n-p, 1)} \sum_i \frac{(y_i - \mu_i)^2}{\mu_i^3}.$$
 
         **Arguments:**
 
