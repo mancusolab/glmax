@@ -10,6 +10,7 @@ import lineax as lx
 from jax import Array, lax
 
 from ..family import ExponentialDispersionFamily
+from .irls import _cold_start
 from .types import _PreparedStart, AbstractFitter, FitResult, Params
 
 
@@ -231,9 +232,9 @@ class NewtonFitter(AbstractFitter, strict=True):
         solver = self.solver if isinstance(self.solver, lx.QR | lx.SVD) else lx.Normal(self.solver)
         if init is None:
             # Project the full starting predictor onto the model X @ beta + offset.
-            target = family.init_eta(y) - offset
+            eta_init, disp_init, aux_init = _cold_start(family, X, y, offset, self)
+            target = eta_init - offset
             beta_init = lx.linear_solve(lx.MatrixLinearOperator(X), target, solver=solver).value
-            disp_init, aux_init = family.init_nuisance()
         else:
             start = _PreparedStart.from_params(family, init)
             beta_init = start.beta

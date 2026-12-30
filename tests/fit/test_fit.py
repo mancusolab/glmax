@@ -25,6 +25,7 @@ import glmax
 
 from glmax import AbstractFitter, FitResult, FittedGLM, InferenceResult, Params
 from glmax._fit import IRLSFitter
+from glmax._fit.irls import _cold_start
 from glmax.family import Binomial, Gamma, Gaussian, NegativeBinomial, Poisson
 from glmax.family.dist import ExponentialDispersionFamily
 from glmax.family.links import (
@@ -935,3 +936,58 @@ def test_nb2_tiny_reciprocal_mean_does_not_erase_score(fitter, use_x64, offset):
         assert_allclose(result.beta, [-1.0], rtol=1e-6)
         assert_allclose(result.score_residual, -1.0, rtol=1e-6)
         assert not result.converged
+
+
+@pytest.mark.parametrize("fitter", [IRLSFitter, glmax.NewtonFitter])
+def test_nb2_cold_start_matches_refined_poisson_moments(fitter):
+    # Each exposure group has its own sample mean equal to its exposure.
+    # The two excess variances on the relative scale are 0 and 0.5.
+    y = jnp.array([0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 4.0, 4.0])
+    X = jnp.ones((8, 1))
+    offset = jnp.log(jnp.repeat(jnp.array([1.0, 2.0]), 4))
+    family = NegativeBinomial()
+    _, alpha = family.update_nuisance(X, y, offset, 1.0, 1.0, aux=0.25)
+    init = Params(jnp.zeros(1), jnp.array(1.0), alpha)
+    strategy = fitter(max_iter=1, tol=1e-10)
+    cold = glmax.fit(family, X, y, offset=offset, fitter=strategy)
+    warm = glmax.fit(family, X, y, offset=offset, fitter=strategy, init=init)
+    assert_allclose(cold.beta, warm.beta, atol=1e-8)
+    assert_allclose(cold.params.aux, warm.params.aux, rtol=1e-7)
+
+
+def test_nb2_dispersion_escapes_small_mean_warm_start():
+    # This fit can stall near alpha=0 if updates can only multiply a tiny
+    # starting value by a bounded factor. The interior solution fits better.
+    y = jnp.ones(2)
+    init = Params(jnp.zeros(1), jnp.array(1.0), jnp.array(1e-9))
+    fit = glmax.fit(NegativeBinomial(), jnp.ones((2, 1)), y, offset=jnp.array([-50.0, 0.0]), init=init)
+    assert fit.converged
+    assert fit.params.aux > 1
+    assert fit.objective < 9
+
+
+@pytest.mark.parametrize("fitter", [IRLSFitter, glmax.NewtonFitter])
+def test_nb2_zero_iterations_preserves_default_alpha(fitter):
+    result = glmax.fit(NegativeBinomial(), jnp.ones((4, 1)), jnp.array([0.0, 0.0, 0.0, 8.0]), fitter=fitter(max_iter=0))
+    assert result.num_iters == 0
+    assert not result.converged
+    assert result.params.aux == 0.1
+
+
+def test_nb2_poisson_start_is_continuous_for_fractional_counts():
+    family = NegativeBinomial()
+    X = jnp.ones((4, 1))
+    y = jnp.array([0.0, 0.0, 1.0, 10.0])
+    eta, _, alpha = _cold_start(family, X, y.at[-1].add(1e-9), jnp.zeros_like(y), IRLSFitter(tol=1e-10))
+    assert_allclose(eta, jnp.log(y.mean()), atol=1e-8)
+    assert alpha > 1
+
+
+def test_nb2_failed_poisson_solve_uses_family_defaults():
+    family = NegativeBinomial()
+    X = jnp.column_stack((jnp.ones(5), jnp.arange(5.0)))
+    y = jnp.array([1.0, 2.0, 1.0, 4.0, 2.0])
+    fitter = IRLSFitter(solver=lx.CG(rtol=1e-8, atol=1e-8, max_steps=1))
+    eta, disp, alpha = _cold_start(family, X, y, jnp.zeros_like(y), fitter)
+    assert_allclose(eta, family.init_eta(y))
+    assert_allclose((disp, alpha), family.init_nuisance())

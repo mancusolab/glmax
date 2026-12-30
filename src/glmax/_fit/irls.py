@@ -8,8 +8,10 @@ import jax.numpy as jnp
 import lineax as lx
 
 from jax import Array, lax
+from jax.scipy.special import gammaln
+from jaxtyping import Scalar
 
-from ..family import ExponentialDispersionFamily
+from ..family import _nb2, ExponentialDispersionFamily, LogLink, NegativeBinomial, Poisson
 from .types import _PreparedStart, AbstractFitter, FitResult, Params
 
 
@@ -38,6 +40,8 @@ def _irls(
     max_iter: int = 1000,
     tol: float = 1e-3,
     step_size: float = 1.0,
+    *,
+    throw: bool = True,
 ) -> _IRLSState:
     """Run IRLS from a complete starting predictor on the link scale."""
 
@@ -57,12 +61,17 @@ def _irls(
         # Scale rows directly to avoid materializing a diagonal weight matrix.
         sqrt_w = jnp.sqrt(weight)
         A = lx.MatrixLinearOperator(X * sqrt_w[:, jnp.newaxis])
-        beta_new = lx.linear_solve(A, z * sqrt_w, solver=solver).value
+        solution = lx.linear_solve(A, z * sqrt_w, solver=solver, throw=throw)
+        beta_new = solution.value
 
         eta_new = X @ beta_new + offset
         disp_new, aux_new = family.update_nuisance(X, y, eta_new, disp, step_size, aux=aux)
         objective_new = objective_fn(eta_new, disp_new, aux_new)
         diff = objective_new - objective
+        if not throw:
+            # A failed pilot solve can still return finite coefficients.
+            # NaN stops the loop with converged=False so initialization falls back.
+            diff = jnp.where(solution.result == lx.RESULTS.successful, diff, jnp.nan)
         # Near the Poisson limit, log alpha can move substantially on a nearly flat likelihood.
         params_stable = True
         if aux is not None:
@@ -91,6 +100,45 @@ def _irls(
     converged = params_stable & (jnp.abs(objective_delta) <= tol)
 
     return _IRLSState(beta, num_iters, converged, disp, aux, objective, objective_delta)
+
+
+class _PoissonPilot(Poisson):
+    """Log-link Poisson fit with the same continuous count extension as NB2."""
+
+    def negloglikelihood(self, y: Array, eta: Array, disp: Scalar = 1.0, aux: Scalar | None = None) -> Array:
+        # The discrete Poisson PMF rejects fractional counts used for
+        # sensitivity analysis, which would change the initialization path.
+        return jnp.exp(eta) - y * eta + gammaln(y + 1)
+
+
+def _cold_start(
+    family: ExponentialDispersionFamily, X: Array, y: Array, offset: Array, fitter: AbstractFitter
+) -> tuple[Array, Array, Array | None]:
+    """Return the complete starting predictor and nuisance values for either fitter."""
+    eta = family.init_eta(y)
+    disp, aux = family.init_nuisance()
+    if fitter.max_iter == 0 or not isinstance(family, NegativeBinomial) or not isinstance(family.glink, LogLink):
+        return eta, disp, aux
+
+    # A log-link Poisson pilot accounts for both the design and exposure.
+    # A failed pilot must not prevent an otherwise valid NB2 fit.
+    pilot = _irls(
+        X, y, _PoissonPilot(), fitter.solver, eta, offset, disp, None, max_iter=100, tol=fitter.tol, throw=False
+    )
+    predictor = X @ pilot.beta + offset
+    mu = jnp.exp(predictor)
+    # E[(Y / mu - 1)**2] = 1 / mu + alpha. Subtract the Poisson term
+    # observation by observation before averaging over unequal exposures.
+    moment = jnp.mean((y / mu - 1) ** 2 - 1 / mu)
+    seed = jnp.clip(moment, _nb2.ALPHA_MIN, _nb2.ALPHA_MAX)
+    valid = pilot.converged & jnp.isfinite(moment) & jnp.all(jnp.isfinite(mu) & (mu > 0))
+
+    def refine():
+        # One backtracked step at the Poisson means, before updating beta.
+        _, alpha = family.update_nuisance(X, y, predictor, disp, step_size=1.0, aux=seed)
+        return predictor, disp, alpha
+
+    return lax.cond(valid, refine, lambda: (eta, disp, aux))
 
 
 class IRLSFitter(AbstractFitter, strict=True):
@@ -178,8 +226,7 @@ class IRLSFitter(AbstractFitter, strict=True):
         convergence metadata.
         """
         if init is None:
-            eta_init = family.init_eta(y)
-            disp_init, aux_init = family.init_nuisance()
+            eta_init, disp_init, aux_init = _cold_start(family, X, y, offset, self)
         else:
             start = _PreparedStart.from_params(family, init)
             eta_init = X @ start.beta + offset

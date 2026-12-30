@@ -13,12 +13,33 @@ Both strategies return the same `FittedGLM` noun and work with JIT compilation a
 ## Starting values and offsets
 
 The linear predictor $\eta = X\beta + \mathrm{offset}$ includes the offset.
-With `init=None`, IRLS starts directly from `family.init_eta(y)`, an estimate of
+With `init=None`, IRLS usually starts from `family.init_eta(y)`, an estimate of
 the complete predictor. Newton needs starting coefficients, so it first
-projects `family.init_eta(y) - offset` onto the columns of `X` by least squares.
+projects the starting predictor minus the offset onto the columns of `X` by least squares.
 
 With a warm start, both fitters use `X @ init.beta + offset` as the initial
 predictor.
+
+### Negative Binomial starting values
+
+With `NegativeBinomial()` and `init=None`, both fitters first run Poisson
+IRLS with the same design, log link, and offset. Each fitted mean
+$\hat\mu_i$ includes the exposure. The initial overdispersion estimate
+subtracts the Poisson contribution to the relative variance.
+
+$$\alpha_0 = \frac{1}{n}\sum_i \left[
+\left(\frac{y_i}{\hat\mu_i}-1\right)^2-\frac{1}{\hat\mu_i}\right]$$
+
+The fitters clip this estimate to $[10^{-9}, 10^9]$ and take one
+backtracked Riemannian Newton step at the Poisson means. They then
+alternate coefficient and overdispersion updates. `num_iters` and
+`max_iter` count only these alternating iterations. The Poisson fit
+has its own limit of 100 iterations and uses the fitter's solver and
+tolerance.
+
+If the Poisson fit fails to converge or the estimate is invalid, fitting
+falls back to `family.init_eta(y)` and `aux=0.1`. Other links use these
+defaults directly. A warm start or `max_iter=0` skips the Poisson fit.
 
 ## Fitter strategies
 

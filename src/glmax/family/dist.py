@@ -862,13 +862,14 @@ class NegativeBinomial(ExponentialDispersionFamily):
     where $\alpha > 0$ is the overdispersion and $r = 1/\alpha$.
 
     Negative Binomial fixes `disp = 1.0` and stores overdispersion in `aux`.
-    Fitting estimates $\alpha$ alongside the coefficients, starting at `0.1`
-    unless a warm start supplies another value.
+    For a log-link fit without a warm start, the fitters estimate an
+    initial $\alpha$ from a Poisson fit with the same design and offset.
+    Other links and warm starts without `aux` use `0.1`.
 
     !!! note "Poisson limit"
         At `aux=0`, `negloglikelihood` evaluates the Poisson limit, including
-        the first two derivatives with respect to $\alpha$. Fitting updates
-        $\alpha$ in log space and bounds each update to $[10^{-9}, 10^9]$.
+        the first two derivatives with respect to $\alpha$. Fitting bounds
+        each update to $[10^{-9}, 10^9]$.
     """
 
     glink: AbstractLink = LogLink()
@@ -969,11 +970,13 @@ class NegativeBinomial(ExponentialDispersionFamily):
         Negative log-likelihood contributions, shape `(n,)`.
         """
         alpha = _resolve_aux(disp, aux)
+        return _nb2.negloglikelihood(y, self._log_mean(eta), alpha)
+
+    def _log_mean(self, eta: Array) -> Array:
+        """Keep log-link predictors on their original scale, even when exp would overflow."""
         if isinstance(self.glink, LogLink):
-            log_mu = eta
-        else:
-            log_mu = jnp.log(jnp.clip(self.glink.inverse(eta), *self._bounds))
-        return _nb2.negloglikelihood(y, log_mu, alpha)
+            return eta
+        return jnp.log(jnp.clip(self.glink.inverse(eta), *self._bounds))
 
     def variance(self, mu: Array, disp: Scalar = 1.0, aux: Scalar | None = None) -> Array:
         r"""Return the NB2 variance at the supplied overdispersion.
@@ -1050,9 +1053,8 @@ class NegativeBinomial(ExponentialDispersionFamily):
     def log_alpha_score_and_hessian(self, X: Array, y: Array, eta: Array, log_alpha: Scalar) -> tuple[Array, Array]:
         r"""Gradient and Hessian of the summed negative log-likelihood w.r.t. $\log\alpha$.
 
-        Differentiates in log-space to ensure $\alpha > 0$ throughout Newton
-        steps. Here $\log \alpha$ is the unconstrained parameter used for
-        Newton updates.
+        This parameterization takes an unconstrained $\log\alpha$ and
+        evaluates the likelihood at $\alpha = \exp(\log\alpha)$.
 
         **Arguments:**
 
@@ -1084,14 +1086,18 @@ class NegativeBinomial(ExponentialDispersionFamily):
         step_size: Scalar = 0.1,
         aux: Scalar | None = None,
     ) -> tuple[Array, Array]:
-        r"""Update $\log\alpha$ with a safeguarded Newton step.
+        r"""Take a backtracked Riemannian Newton step for NB2 overdispersion.
 
-        Clip the starting value and each trial to $\alpha \in [10^{-9}, 10^9]$.
-        Use the downhill direction when curvature is nonpositive. Limit the
-        change to one log unit before damping and halve the step until the
-        negative log-likelihood is finite and does not increase beyond
-        floating-point roundoff. Keep the previous alpha if no trial
-        succeeds after 30 halvings.
+        Hold the fitted means fixed. With $q_i = \mu_i/(1+\alpha\mu_i)$
+        and $b = \sum_i q_i^3 / \sum_i q_i^2$, the curvature of the summed
+        negative log-likelihood $L$ is $L''(\alpha) + b L'(\alpha)$.
+        Nonpositive or nonfinite curvature falls back to the metric
+        $\frac{1}{2}\sum_i q_i^2$.
+
+        Clip the starting value and each trial to $[10^{-9}, 10^9]$.
+        Halve the tangent step until the objective is finite and does
+        not increase. Keep the clipped starting value if the metric or
+        score is invalid or no trial succeeds after 30 halvings.
 
         **Arguments:**
 
@@ -1107,25 +1113,21 @@ class NegativeBinomial(ExponentialDispersionFamily):
         `(1.0, new_alpha)`.
         """
         alpha = jnp.clip(_resolve_aux(disp, aux), _nb2.ALPHA_MIN, _nb2.ALPHA_MAX)
-        log_alpha = jnp.log(alpha)
-        score, hess = self.log_alpha_score_and_hessian(X, y, eta, log_alpha)
-        # Nonpositive curvature can send Newton uphill. In that case subtract
-        # the gradient sign, keeping the division safe in both JAX branches.
-        curvature = jnp.where(hess > 0, hess, 1.0)
-        direction = jnp.where(hess > 0, jnp.clip(score / curvature, -1.0, 1.0), jnp.sign(score))
-        baseline = jnp.sum(self.negloglikelihood(y, eta, aux=alpha))
+        log_mu = self._log_mean(eta)
 
-        # Roundoff at a stationary point must not damp the local derivative.
-        slack = 8 * jnp.finfo(baseline.dtype).eps * jnp.maximum(1.0, jnp.abs(baseline))
+        def objective(a):
+            return jnp.sum(_nb2.negloglikelihood(y, log_mu, a))
+
+        # A unit tangent gives the objective, score, and curvature in one pass.
+        (baseline, score), (_, hessian) = jax.jvp(jax.value_and_grad(objective), (alpha,), (jnp.ones_like(alpha),))
+        direction, connection = _nb2.riemannian_direction(log_mu, alpha, score, hessian)
 
         def trial(halvings):
-            change = step_size * direction * 0.5**halvings
-            # Clip in alpha space so a boundary solution lands exactly on the bound.
-            return jnp.clip(alpha * jnp.exp(-change), _nb2.ALPHA_MIN, _nb2.ALPHA_MAX)
+            return _nb2.retract(alpha, step_size * direction * 0.5**halvings, connection)
 
         def acceptable(candidate):
-            objective = jnp.sum(self.negloglikelihood(y, eta, aux=candidate))
-            return jnp.isfinite(objective) & (objective <= baseline + slack)
+            value = objective(candidate)
+            return jnp.isfinite(value) & (value <= baseline)
 
         # Only the discrete step selection is outside the derivative path.
         halvings = jax.lax.while_loop(lambda k: (k < 30) & ~acceptable(trial(k)), lambda k: k + 1, 0)
@@ -1138,7 +1140,7 @@ class NegativeBinomial(ExponentialDispersionFamily):
         **Returns:**
 
         The pair `(1.0, 0.1)`. GLM dispersion is fixed at 1.0 and
-        overdispersion $\alpha$ starts at 0.1.
+        `0.1` is the fallback when no data-dependent estimate is available.
         """
         return jnp.array(1.0), jnp.array(0.1)
 
