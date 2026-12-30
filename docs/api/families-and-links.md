@@ -20,19 +20,10 @@ $\mu$, and how [`glmax.Params`](fit/index.md#glmax.Params) fields are interprete
 - `aux` carries optional family-specific state. Negative Binomial uses it
   for overdispersion $\alpha$, which starts at `0.1` if omitted.
 
-!!! warning "Response means are not always inverse-link values"
-    For most families, the inverse link is the response mean:
-    $\mu = g^{-1}(\eta)$. This is the Gaussian, Poisson, Gamma, Inverse
-    Gaussian, and Negative Binomial behavior.
-
-    Grouped Binomial is different. With `Binomial(n_trials=N)`, the inverse
-    link gives the success probability $p = g^{-1}(\eta)$, but the observed
-    response is a success count. The response-scale mean is therefore
-    $\mu = Np$. `fitted.mu`, `glmax.predict(...)`, diagnostics, CDFs, and
-    deviance calculations use this response-scale mean.
-
-    The general contract is `fitted.mu == family.response_mean(...)`, and
-    `predict(...)` returns that same response-scale mean.
+`fitted.mu` and `glmax.predict(...)` use `family.response_mean(...)` to
+return the mean on the scale of `y`. For [grouped Binomial responses](#glmax.Binomial),
+this is the expected number of successes. The inverse link gives the
+success probability per trial.
 
 ---
 
@@ -109,13 +100,6 @@ auxiliary value only if the family defines an auxiliary default. Override
             - __init__
 
 ---
-
-The Negative Binomial likelihood uses $\operatorname{Var}(Y)=\mu+\alpha\mu^2$.
-At `aux=0`, `negloglikelihood` evaluates the Poisson limit, including the
-first and second derivatives with respect to $\alpha$. Fitting keeps
-$\alpha$ positive and bounds updates to $[10^{-9},10^9]$.
-With the log link, the working weight is $1/(1/\mu+\alpha)$, which avoids
-squaring large means.
 
 ::: glmax.NegativeBinomial
     options:
